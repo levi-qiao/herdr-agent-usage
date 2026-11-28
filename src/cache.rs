@@ -393,6 +393,7 @@ impl CacheStore {
         );
         merge_session_windows(&mut snapshot, previous_snapshot, session_id, quota_scope);
         merge_session_accounts(&mut snapshot, previous_snapshot);
+        preserve_and_fanout_agy_account(&mut snapshot, session_id);
         let current_session_ids = session_id
             .map(|session_id| vec![session_id.to_string()])
             .unwrap_or_default();
@@ -489,6 +490,7 @@ impl CacheStore {
         }
         merge_session_windows(&mut snapshot, previous.as_ref(), session_id, None);
         merge_session_accounts(&mut snapshot, previous.as_ref());
+        preserve_and_fanout_agy_account(&mut snapshot, session_id);
         let current_session_ids = session_id
             .map(|session_id| vec![session_id.to_string()])
             .unwrap_or_default();
@@ -1396,6 +1398,45 @@ fn previous_windows_for_merge<'a>(
                 .is_empty()
                 .then_some(previous.windows.as_slice())
         })
+}
+
+/// Copy the newest Agy reading onto every session stamped with the same
+/// digest as the session that just wrote it. A different digest keeps the
+/// windows its own statusLine stored.
+///
+/// The digest lives only in `session_accounts`. Copying it onto `account_id`
+/// makes the snapshot look like a switched credential login, and the sidebar
+/// then publishes "signed-in account changed" with no windows.
+fn preserve_and_fanout_agy_account(snapshot: &mut ProviderSnapshot, session_id: Option<&str>) {
+    if snapshot.provider != Provider::Agy || !snapshot.session_quota_only {
+        return;
+    }
+    snapshot.account_id = None;
+    if snapshot.windows.is_empty() {
+        return;
+    }
+    let account = session_id
+        .and_then(|session_id| snapshot.session_accounts.get(session_id))
+        .cloned()
+        .or_else(|| {
+            let mut digests = snapshot.session_accounts.values();
+            let first = digests.next()?.clone();
+            digests.all(|digest| digest == &first).then_some(first)
+        });
+    let Some(account) = account else {
+        return;
+    };
+    let same_account: Vec<String> = snapshot
+        .session_accounts
+        .iter()
+        .filter(|(_, digest)| *digest == &account)
+        .map(|(session_id, _)| session_id.clone())
+        .collect();
+    for session_id in same_account {
+        snapshot
+            .session_windows
+            .insert(session_id, snapshot.windows.clone());
+    }
 }
 
 /// Keep the account every retained session recorded. This observation's own

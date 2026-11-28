@@ -372,6 +372,16 @@ fn context_is_the_penultimate_row_and_model_shares_provider_style() {
         })
         .unwrap();
     assert_eq!(context_index + 1, limit_index);
+    // The shared window row, then Agy's two extra pool rows. They collapse
+    // when empty, and the nest gap stays the last row.
+    assert!(row_contains_token(
+        rows.get(limit_index + 1).unwrap(),
+        "$quota_pool_normal"
+    ));
+    assert!(row_contains_token(
+        rows.get(limit_index + 2).unwrap(),
+        "$quota_pool_b_normal"
+    ));
     let nest_gap_index = rows
         .iter()
         .position(|row| {
@@ -385,7 +395,7 @@ fn context_is_the_penultimate_row_and_model_shares_provider_style() {
             })
         })
         .unwrap();
-    assert_eq!(limit_index + 1, nest_gap_index);
+    assert_eq!(limit_index + 3, nest_gap_index);
     assert_eq!(nest_gap_index + 1, rows.len());
 
     let identity = rows

@@ -148,6 +148,12 @@ pub struct MetadataTokens {
     pub quota_week_severity: Option<Severity>,
     pub quota_month: String,
     pub quota_month_severity: Option<Severity>,
+    /// Fourth and fifth Agy pool buckets. Empty for every other provider, so
+    /// those sidebar rows collapse.
+    pub quota_pool: String,
+    pub quota_pool_severity: Option<Severity>,
+    pub quota_pool_b: String,
+    pub quota_pool_b_severity: Option<Severity>,
     pub quota_context: String,
     /// Read from context *left*, on the same bands as the window severities,
     /// whichever side of the ledger the row prints. Only `gauges` renders it.
@@ -292,9 +298,28 @@ impl MetadataTokens {
             provider_model_label(&quota_provider, &quota_model, shape.content_width);
         let narrow_identity =
             shape.content_width > 0 && shape.content_width < NARROW_IDENTITY_CONTENT_WIDTH;
-        let five_hour = window_in(windows, WindowKind::FiveHour);
-        let weekly = window_in(windows, WindowKind::Weekly);
-        let monthly = window_in(windows, WindowKind::Monthly);
+        // Parser output carries a pool label and is already in sidebar order.
+        // A window list that only has kinds, including an older test fixture
+        // and a non-Agy provider, still picks 5h/7d/30d by kind.
+        let agy_pools = snapshot.provider == Provider::Agy
+            && windows.iter().any(|window| window.source_label.is_some());
+        let five_hour = if agy_pools {
+            windows.first()
+        } else {
+            window_in(windows, WindowKind::FiveHour)
+        };
+        let weekly = if agy_pools {
+            windows.get(1)
+        } else {
+            window_in(windows, WindowKind::Weekly)
+        };
+        let monthly = if agy_pools {
+            windows.get(2)
+        } else {
+            window_in(windows, WindowKind::Monthly)
+        };
+        let pool = agy_pools.then(|| windows.get(3)).flatten();
+        let pool_b = agy_pools.then(|| windows.get(4)).flatten();
         let five_hour_stale = five_hour
             .and_then(|_| stale_quota_age(snapshot, session_id, WindowKind::FiveHour, now_unix));
         let weekly_stale = weekly
@@ -358,6 +383,18 @@ impl MetadataTokens {
                     Severity::for_window(window, now_unix)
                 }
             }),
+            quota_pool: pool
+                .map(|window| {
+                    sidebar_window_parts(window, now_unix, style, shape, pacing).rendered()
+                })
+                .unwrap_or_default(),
+            quota_pool_severity: pool.map(|window| Severity::for_window(window, now_unix)),
+            quota_pool_b: pool_b
+                .map(|window| {
+                    sidebar_window_parts(window, now_unix, style, shape, pacing).rendered()
+                })
+                .unwrap_or_default(),
+            quota_pool_b_severity: pool_b.map(|window| Severity::for_window(window, now_unix)),
             quota_context: sidebar_context(context, style, shape),
             quota_context_severity: context.map(|context| context_severity(context, style)),
             quota_cache: sidebar_cache(context),
@@ -370,6 +407,13 @@ impl MetadataTokens {
             // genuinely fresh observation can re-arm it.
             quota_headroom: if has_stale_quota {
                 None
+            } else if agy_pools {
+                // Every Agy bucket is on screen, including the pool rows past
+                // the three shared slots. The tightest of those is the sort.
+                windows
+                    .iter()
+                    .map(|window| window.remaining_percent.clamp(0.0, 100.0).floor() as u8)
+                    .min()
             } else {
                 headroom(windows, fields)
             },
@@ -403,6 +447,10 @@ impl MetadataTokens {
             quota_week_severity: None,
             quota_month: String::new(),
             quota_month_severity: None,
+            quota_pool: String::new(),
+            quota_pool_severity: None,
+            quota_pool_b: String::new(),
+            quota_pool_b_severity: None,
             quota_context: String::new(),
             quota_context_severity: None,
             quota_cache: String::new(),
@@ -2068,7 +2116,9 @@ mod tests {
             PercentStyle::default(),
             SidebarShape::default(),
         );
-        assert_eq!(pane_a.quota_5h, "5h 90% 4h07m");
+        // One login, so the quota is the newest mailbox. The model and context
+        // stay on the pane that reported them.
+        assert_eq!(pane_a.quota_5h, "5h 20% 4h07m");
         assert_eq!(pane_a.quota_provider_model, "Agy");
         assert_eq!(pane_a.quota_context, "");
         assert_eq!(pane_a.quota_cache, "");
@@ -2080,6 +2130,7 @@ mod tests {
             PercentStyle::default(),
             SidebarShape::default(),
         );
+        assert_eq!(pane_b.quota_5h, "5h 20% 4h07m");
         assert_eq!(pane_b.quota_provider_model, "Agy/Claude Sonnet");
         assert_eq!(pane_b.quota_context, "context 70%");
     }
