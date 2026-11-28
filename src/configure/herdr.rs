@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
-const QUOTA_ROW_MARKERS: [&str; 69] = [
+const QUOTA_ROW_MARKERS: [&str; 77] = [
     "$quota_badge",
     "$quota_state",
     "$quota_icon",
@@ -62,6 +62,14 @@ const QUOTA_ROW_MARKERS: [&str; 69] = [
     "$quota_month_warning",
     "$quota_month_danger",
     "$quota_month_unknown",
+    "$quota_pool_normal",
+    "$quota_pool_warning",
+    "$quota_pool_danger",
+    "$quota_pool_unknown",
+    "$quota_pool_b_normal",
+    "$quota_pool_b_warning",
+    "$quota_pool_b_danger",
+    "$quota_pool_b_unknown",
     "$quota_share_5h_normal",
     "$quota_share_5h_warning",
     "$quota_share_5h_danger",
@@ -1319,6 +1327,17 @@ fn append_packed_quota_rows(rows: &mut Array) {
     rows.push(Value::Array(context_row));
 
     append_window_row(rows, palette);
+    // Not on the packed one-liner: that row already holds twelve severity
+    // tokens. These stay their own rows and collapse when empty.
+    append_extra_pool_rows(rows, palette);
+}
+
+fn append_extra_pool_rows(rows: &mut Array, palette: [&'static str; 3]) {
+    for base in ["quota_pool", "quota_pool_b"] {
+        let mut row = Array::new();
+        append_window_style_tokens(&mut row, base, palette);
+        rows.push(Value::Array(row));
+    }
 }
 
 fn append_share_window_rows(rows: &mut Array, layout: SidebarLayout) {
@@ -1350,6 +1369,9 @@ fn append_window_rows(rows: &mut Array, layout: SidebarLayout) {
     let mut month = Array::new();
     append_window_style_tokens(&mut month, "quota_month", palette);
     rows.push(Value::Array(month));
+    // Agy's fourth and fifth buckets. Empty for every other provider, and an
+    // empty token collapses the row, so Claude and Codex stay on three lines.
+    append_extra_pool_rows(rows, palette);
 }
 
 fn append_cache_error_and_context_rows(rows: &mut Array, layout: SidebarLayout) {
@@ -2543,22 +2565,22 @@ rows = [["state_icon", "agent"]]
             (
                 "",
                 [
-                    "c1884f4aa06a586bcb984577c124d93554b55a85813f61a00f3fa0a72ade2898",
-                    "6ee4dda7e2a613580ff4b7f7582f8b554d8bae9f2fd64fce9d94e015d6fb4172",
+                    "b2d5088c4dd0479d4f1d51e3bb0254a1118f10de9c9c7724a8e868cf99707ef6",
+                    "4b192a9e7877e2d96429a21dbf2211e6c326a9bfca1f68f7be00ce3a031d1332",
                 ],
             ),
             (
                 "[ui.sidebar.agents]\nrows = [[\"state_icon\", \"machine\", \"workspace\", \"tab\"], [\"agent\"]]\n",
                 [
-                    "1e33b5299d85253ba6f7d574ed06db9332643d2e7b272695573c8d8774c2b37c",
-                    "9310e109c5b0612f29bfe43cfb227a0209eea60481ef3d0d0a7b6aaf267f8da7",
+                    "74a79b5bd4a29d4c4a4faf66df187bf6551d033a13834165b99efb2623f87069",
+                    "e8a60d9cb7097984194124ba95bc50c2b0c38a2b9ec059bb6e6ca7e05e92fc58",
                 ],
             ),
             (
                 "[ui.sidebar.agents]\nrows = [[\"state_icon\", { token = \"tab\", bold = true }, \"$quota_provider_model\"], [\"$quota_topic\"]] # herdr-agent-quota-row\n",
                 [
-                    "1e33b5299d85253ba6f7d574ed06db9332643d2e7b272695573c8d8774c2b37c",
-                    "9310e109c5b0612f29bfe43cfb227a0209eea60481ef3d0d0a7b6aaf267f8da7",
+                    "74a79b5bd4a29d4c4a4faf66df187bf6551d033a13834165b99efb2623f87069",
+                    "e8a60d9cb7097984194124ba95bc50c2b0c38a2b9ec059bb6e6ca7e05e92fc58",
                 ],
             ),
         ] {

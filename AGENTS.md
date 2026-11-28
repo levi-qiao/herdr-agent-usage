@@ -166,30 +166,37 @@ at all, so a failed key beside a working one is invisible and not counted.
 - Claude/Agy StatusLine has no reliable serving-account ID. New observations
   carry `session_quota_only`; they never share windows by profile directory.
   Rebuild old mailboxes from their raw payload, not merged profile windows.
+  Agy's statusLine `email` is hashed (`sha256("agy\0" || lowercase email)`)
+  into `session_accounts` only. The address is not stored, and the digest is
+  not an `account_id`: Agy has no credential login, so a digest there is a
+  switched account and the sidebar drops every window. Panes with the same
+  digest show the newest mailbox. A pane with no digest follows that mailbox
+  only while a single account is known. A different digest keeps its own
+  windows. Model, context, and topic stay on the pane.
 - The Claude statusLine hook stamps `session_accounts` with
   `sha256(accountUuid\0organizationUuid)` from `oauthAccount` in the
   `.claude.json` of its own `CLAUDE_CONFIG_DIR` (else `~/.claude.json`). Only
   those fields are deserialized; the file also holds MCP `env` values.
   Sessions with one stamp are one account: they share a sidebar row and show
-  the newest reading among them. No stamp means no sharing. Agy has no stamp
-  and never shares a row.
+  the newest reading among them. No stamp means no sharing. Agy stamps the
+  email digest above and shows the same numbers on every pane of that login.
+  It still does not share a sidebar row: each pane keeps its own identity,
+  model, context, and topic.
 - Sidebar row sharing goes through `herdr::QuotaGroups`, built from Herdr's
   inventory order. Under Herdr's own agent order only a run of adjacent panes
   is one group, and its first pane is the head. Do not derive group
   membership from `nest_group_key` alone. Under either plugin view
   (`quota`, `tabs`) every same-payer pane in a Space is one group; the tabs
   view heads it with the first pane in inventory order.
-- Agy publishes the account's pools, not the active model's pool. The
-  sidebar has three rows, filled in order Gemini, Argon, Claude (the `3p-*`
-  pool, shared with GPT). Each pool contributes its tighter bucket first.
-  A spare row shows a weekly bucket that pass left out, so Claude's week is
-  not dropped while Gemini still has a second period. A Carbon session whose
-  Claude 5h is the tighter Claude bucket reads `g7d`, `c5h`, and `c7d`. When
-  both weeks are the looser bucket, the spare stays with the tighter week
-  (`g5h`, `cla`, `g7d`). Pro therefore reads `gem`, `arn`, `cla`. Do not hide
-  a pool because the model name did not
+- Agy publishes the account's pools, not the active model's pool. Every
+  bucket the statusLine sent is a row, in order Gemini 5h, Gemini 7d, Argon,
+  Claude 5h, Claude 7d (the `3p-*` pool, shared with GPT). A pool with one
+  row is `gem` / `arn` / `cla`. A pool with both periods is `g5h` / `g7d` or
+  `c5h` / `c7d`. The first three rows use the shared slots. The fourth and
+  fifth use the Agy pool rows, which stay empty for every other provider so
+  those rows collapse. Do not hide a pool because the model name did not
   match it, and do not invent a Carbon-specific bucket the statusLine did
-  not send.
+  not send. Headroom and alerts use the tightest of the rows actually shown.
 - Agy's topic is the conversation title in
   `~/.gemini/antigravity-cli/annotations/<conversation>.pbtxt` (`title`),
   not the last `>` prompt and not the OSC title `agy`. Read that title from

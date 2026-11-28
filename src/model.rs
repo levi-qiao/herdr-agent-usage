@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -710,11 +710,14 @@ pub struct ProviderSnapshot {
     #[serde(default)]
     pub session_contexts: BTreeMap<String, ContextUsage>,
     /// StatusLine quota observations keyed by the exact provider session ID.
-    /// Direct API collectors leave this map empty. Claude and Agy snapshots
-    /// keep these windows conversation-local: Agy's gemini/3p allowance is an
-    /// account pool, but which pool applies is selected by that conversation's
-    /// active model. An unmatched Agy Herdr id may use a stored conversation
-    /// only when exactly one conversation is observable.
+    /// Direct API collectors leave this map empty. Claude windows stay
+    /// conversation-local except for sessions that share an account digest.
+    /// Agy's pools belong to the account. Panes with the same email digest
+    /// show the newest statusLine. A pane with no digest follows that newest
+    /// reading only while a single account is known. Model and context stay
+    /// on the conversation. An unmatched Agy Herdr id may use a stored
+    /// conversation's model and context only when exactly one conversation
+    /// is observable.
     #[serde(default)]
     pub session_windows: BTreeMap<String, Vec<UsageWindow>>,
     /// Per-window freshness evidence for Claude's session-local quota.
@@ -955,15 +958,18 @@ impl ProviderSnapshot {
     /// Return the quota windows for a pane's session.
     ///
     /// Context and model are session-local. Grok, Codex, and Devin have
-    /// provider-level quota windows. Claude and Agy statusLine windows stay
-    /// keyed by conversation: Agy's quota belongs to the account, but the
-    /// active conversation's model selects the gemini or 3p pool.
+    /// provider-level quota windows. Claude statusLine windows stay keyed by
+    /// conversation, except sessions that share an account digest. Agy's pools
+    /// belong to the login: a session whose digest matches the newest mailbox,
+    /// and an unstamped session while only one account is known, show that
+    /// mailbox. A different digest keeps the windows stored for that session.
     ///
     /// Lookup order:
-    /// 1. Agy with no Herdr session id → latest top-level statusLine windows.
+    /// 1. Agy with no Herdr session id, or an Agy session that shares the
+    ///    newest mailbox → top-level statusLine windows.
     /// 2. Session-local snapshot → exact session windows, or the newest
-    ///    session on the same recorded Claude account; Agy may bridge an
-    ///    unmatched subagent id only when exactly one conversation is stored.
+    ///    session on the same recorded Claude account. Agy does not bridge an
+    ///    unmatched id onto another account's quota.
     /// 3. Session has a legacy Claude profile scope → canonical scope windows.
     /// 4. Session has legacy `session_windows` → those.
     /// 5. Every keyed map is empty → top-level windows (Grok/Codex/Devin and a
@@ -991,7 +997,9 @@ impl ProviderSnapshot {
     }
 
     fn raw_windows_for_session(&self, session_id: Option<&str>) -> &[UsageWindow] {
-        if self.provider == Provider::Agy && session_id.is_none() {
+        if self.provider == Provider::Agy
+            && (session_id.is_none() || self.agy_shares_newest(session_id))
+        {
             return &self.windows;
         }
         if self.session_quota_only {
@@ -1022,6 +1030,59 @@ impl ProviderSnapshot {
             return &self.windows;
         }
         &[]
+    }
+
+    /// Whether this Agy session should render the newest mailbox.
+    ///
+    /// The digest is `session_accounts` for that exact session id. Bridging a
+    /// subagent id is not evidence of who pays. The newest mailbox is the
+    /// top-level `windows`; the session whose stored windows still equal
+    /// them is the one that wrote them. No digest follows the mailbox only
+    /// while zero or one account is known, so the panes on a single login
+    /// match before the first stamp and stop matching once a second login
+    /// has been seen. A different digest keeps its own windows.
+    /// `account_id` is not an Agy login.
+    fn agy_shares_newest(&self, session_id: Option<&str>) -> bool {
+        let Some(session_id) = session_id else {
+            return true;
+        };
+        let digest = self.session_accounts.get(session_id).map(String::as_str);
+        let known = self.agy_known_accounts();
+        match (digest, self.agy_newest_digest()) {
+            (Some(digest), Some(newest)) => digest == newest,
+            (Some(_), None) | (None, _) => known <= 1,
+        }
+    }
+
+    /// Digest of the login that produced the top-level windows.
+    ///
+    /// Several sessions match after the same reading is copied onto them.
+    /// They have to agree. Two different digests both matching is ambiguous,
+    /// so nobody borrows the top-level windows.
+    fn agy_newest_digest(&self) -> Option<&str> {
+        let mut found = None;
+        for (session_id, windows) in &self.session_windows {
+            if windows != &self.windows {
+                continue;
+            }
+            let Some(digest) = self.session_accounts.get(session_id).map(String::as_str) else {
+                continue;
+            };
+            match found {
+                None => found = Some(digest),
+                Some(current) if current == digest => {}
+                Some(_) => return None,
+            }
+        }
+        found
+    }
+
+    fn agy_known_accounts(&self) -> usize {
+        let mut digests = BTreeSet::new();
+        for digest in self.session_accounts.values() {
+            digests.insert(digest.as_str());
+        }
+        digests.len()
     }
 
     pub fn with_account_id(mut self, account_id: Option<String>) -> Self {
@@ -2015,13 +2076,14 @@ mod tests {
             ContextUsage::new(70.0).unwrap(),
         );
 
+        // No stamp yet, so both conversations follow the newest mailbox.
         assert_eq!(
             snapshot
                 .windows_for_session(Some("parent-gemini"))
                 .first()
                 .unwrap()
                 .used_percent,
-            10.0
+            80.0
         );
         assert_eq!(
             snapshot.model_for_session(Some("parent-gemini")),
@@ -2034,9 +2096,16 @@ mod tests {
             Some(20.0)
         );
 
-        assert!(snapshot
-            .windows_for_session(Some("unknown-subagent"))
-            .is_empty());
+        // No account stamp yet, so quota follows the newest mailbox. Model
+        // and context still do not cross conversations.
+        assert_eq!(
+            snapshot
+                .windows_for_session(Some("unknown-subagent"))
+                .first()
+                .unwrap()
+                .used_percent,
+            80.0
+        );
         assert_eq!(snapshot.model_for_session(Some("unknown-subagent")), None);
         assert!(snapshot
             .context_for_session(Some("unknown-subagent"))
@@ -2068,13 +2137,15 @@ mod tests {
             .session_contexts
             .insert("w1:p2".to_string(), ContextUsage::new(70.0).unwrap());
 
+        // One login is known, so both panes show the newest quota. The model
+        // and context stay on the pane that reported them.
         assert_eq!(
             snapshot
                 .windows_for_session(Some("w1:p1"))
                 .first()
                 .unwrap()
                 .used_percent,
-            10.0
+            80.0
         );
         assert_eq!(snapshot.model_for_session(Some("w1:p1")), None);
         assert!(snapshot.context_for_session(Some("w1:p1")).is_none());
@@ -2089,6 +2160,84 @@ mod tests {
                 .map(|context| context.used_percent),
             Some(70.0)
         );
+    }
+
+    #[test]
+    fn agy_panes_on_one_account_share_the_newest_quota_and_another_account_does_not() {
+        let mut snapshot = ProviderSnapshot::new(
+            Provider::Agy,
+            vec![quota_window(WindowKind::FiveHour, 15.0, 10_000)],
+            1,
+        )
+        .session_local();
+        snapshot
+            .session_accounts
+            .insert("w1:p1".to_string(), "agy:one".to_string());
+        snapshot
+            .session_accounts
+            .insert("w1:p2".to_string(), "agy:one".to_string());
+        snapshot
+            .session_accounts
+            .insert("w1:p3".to_string(), "agy:two".to_string());
+        // The writer session's stored windows are the top-level reading.
+        // That match is what names the newest login. `account_id` is not.
+        snapshot.session_windows.insert(
+            "w1:p1".to_string(),
+            vec![quota_window(WindowKind::FiveHour, 15.0, 10_000)],
+        );
+        snapshot.session_windows.insert(
+            "w1:p2".to_string(),
+            vec![quota_window(WindowKind::FiveHour, 80.0, 10_000)],
+        );
+        snapshot.session_windows.insert(
+            "w1:p3".to_string(),
+            vec![quota_window(WindowKind::FiveHour, 40.0, 10_000)],
+        );
+        snapshot
+            .session_models
+            .insert("w1:p1".to_string(), "Gemini Flash".to_string());
+        snapshot
+            .session_models
+            .insert("w1:p3".to_string(), "Claude Sonnet".to_string());
+
+        assert_eq!(
+            snapshot
+                .windows_for_session(Some("w1:p1"))
+                .first()
+                .unwrap()
+                .used_percent,
+            15.0
+        );
+        assert_eq!(
+            snapshot
+                .windows_for_session(Some("w1:p2"))
+                .first()
+                .unwrap()
+                .used_percent,
+            15.0
+        );
+        assert_eq!(
+            snapshot
+                .windows_for_session(Some("w1:p3"))
+                .first()
+                .unwrap()
+                .used_percent,
+            40.0
+        );
+        assert!(snapshot
+            .windows_for_session(Some("w1:unstamped"))
+            .is_empty());
+        assert_eq!(
+            snapshot.model_for_session(Some("w1:p1")),
+            Some("Gemini Flash")
+        );
+        assert_eq!(snapshot.model_for_session(Some("w1:p2")), None);
+        assert_eq!(
+            snapshot.model_for_session(Some("w1:p3")),
+            Some("Claude Sonnet")
+        );
+        assert_eq!(snapshot.account_id, None);
+        assert!(snapshot.usable_for_account(None, None));
     }
 
     #[test]

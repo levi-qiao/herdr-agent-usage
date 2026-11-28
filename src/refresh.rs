@@ -357,13 +357,25 @@ fn provider_snapshot_for_display(
     cache: &CacheStore,
     provider: Provider,
 ) -> Result<Option<ProviderSnapshot>> {
-    let saved = cache.load(provider)?;
+    let mut saved = cache.load(provider)?;
     if !matches!(provider, Provider::Claude | Provider::Agy) {
         return Ok(saved);
     }
-    let Some(mailbox) = statusline_mailbox_snapshot(cache, provider) else {
+    // An older build stored the Agy email digest in `account_id`. That field
+    // is a credential login, which Agy does not have, so the digest made
+    // every pane look like a switched account. Drop it on the way to the
+    // sidebar; the session map still says who shares the newest reading.
+    if provider == Provider::Agy {
+        if let Some(snapshot) = saved.as_mut() {
+            snapshot.account_id = None;
+        }
+    }
+    let Some(mut mailbox) = statusline_mailbox_snapshot(cache, provider) else {
         return Ok(saved);
     };
+    if provider == Provider::Agy {
+        mailbox.account_id = None;
+    }
     match saved {
         Some(saved) if mailbox.fetched_at_unix <= saved.fetched_at_unix => Ok(Some(saved)),
         _ => Ok(Some(mailbox)),
@@ -1795,10 +1807,10 @@ fn load_statusline_snapshot(cache: &CacheStore, provider: Provider) -> Result<Fe
             _ => snapshot,
         };
     } else if provider == Provider::Agy {
-        // The stored rows are the previous parser's choice of three slots.
-        // The mailbox still has the raw pools, so a spare-slot change applies
-        // to this session on the next read. Another session keeps the rows
-        // its own statusLine stored.
+        // The stored rows may be an older three-slot choice. The mailbox
+        // still has every pool, so the full set replaces this session's copy.
+        // Same-account panes read the top-level windows. A different account
+        // keeps the rows stored under its own session.
         if let Ok(parsed) =
             crate::providers::agy::parse_statusline(&value, snapshot.fetched_at_unix)
         {
@@ -1809,6 +1821,9 @@ fn load_statusline_snapshot(cache: &CacheStore, provider: Provider) -> Result<Fe
                     .insert(session_id.to_string(), snapshot.windows.clone());
             }
         }
+    }
+    if provider == Provider::Agy {
+        crate::providers::agy::stamp_account(&mut snapshot, &value, session_id.as_deref());
     }
     let previous_cache = cache
         .load(provider)
@@ -3639,15 +3654,22 @@ mod tests {
     }
 
     #[test]
-    fn an_agy_mailbox_reapplies_pool_rows_without_touching_another_session() {
+    fn an_agy_mailbox_reapplies_every_pool_and_leaves_another_account() {
         let dir = tempdir().unwrap();
         let cache = CacheStore::new(dir.path());
+        let same_account = crate::providers::agy::account_digest("person@example.com").unwrap();
         let observation = serde_json::json!({
             "snapshot": {
                 "provider": "agy",
                 "source": "agy-statusline",
                 "fetched_at_unix": 10,
                 "session_quota_only": true,
+                "account_id": same_account,
+                "session_accounts": {
+                    "w1:p1": same_account,
+                    "w1:p-same": same_account,
+                    "w1:p2": "agy:other"
+                },
                 "windows": [
                     {"kind":"five_hour","used_percent":14.0,"remaining_percent":86.0,"source_label":"g7d"},
                     {"kind":"weekly","used_percent":30.0,"remaining_percent":70.0,"source_label":"cla"},
@@ -3659,6 +3681,9 @@ mod tests {
                         {"kind":"weekly","used_percent":30.0,"remaining_percent":70.0,"source_label":"cla"},
                         {"kind":"monthly","used_percent":4.0,"remaining_percent":96.0,"source_label":"g5h"}
                     ],
+                    "w1:p-same": [
+                        {"kind":"five_hour","used_percent":10.0,"remaining_percent":90.0,"source_label":"gem"}
+                    ],
                     "w1:p2": [
                         {"kind":"five_hour","used_percent":10.0,"remaining_percent":90.0,"source_label":"gem"}
                     ]
@@ -3666,6 +3691,7 @@ mod tests {
             },
             "payload": {
                 "session_id": "w1:p1",
+                "email": "person@example.com",
                 "quota": {
                     "gemini-5h": {"remaining_fraction": 0.96},
                     "gemini-weekly": {"remaining_fraction": 0.86},
@@ -3686,17 +3712,62 @@ mod tests {
             .iter()
             .map(UsageWindow::display_label)
             .collect();
-        assert_eq!(labels, ["g7d", "c5h", "c7d"]);
-        let own = fetched.snapshot.session_windows.get("w1:p1").unwrap();
+        assert_eq!(labels, ["g5h", "g7d", "c5h", "c7d"]);
+        let labels_of = |session: &str| {
+            let windows = fetched.snapshot.windows_for_session(Some(session));
+            windows
+                .iter()
+                .map(|window| window.display_label().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels_of("w1:p1"), ["g5h", "g7d", "c5h", "c7d"]);
+        assert_eq!(labels_of("w1:p-same"), ["g5h", "g7d", "c5h", "c7d"]);
+        assert_eq!(labels_of("w1:p2"), ["gem"]);
+        assert_eq!(fetched.snapshot.model_for_session(Some("w1:p-same")), None);
+        assert_eq!(fetched.snapshot.account_id, None);
+        assert!(fetched.snapshot.usable_for_account(None, None));
+    }
+
+    #[test]
+    fn an_agy_mailbox_keeps_its_windows_when_an_older_build_stamped_account_id() {
+        let directory = tempdir().unwrap();
+        let cache = CacheStore::new(directory.path());
+        let observation = serde_json::json!({
+            "snapshot": {
+                "provider": "agy",
+                "source": "agy-statusline",
+                "fetched_at_unix": 500,
+                "session_quota_only": true,
+                "account_id": "agy:poison",
+                "session_accounts": {"w1:p1": "agy:one"},
+                "windows": [
+                    {"kind":"five_hour","used_percent":53.0,"remaining_percent":47.0,"source_label":"g5h"}
+                ],
+                "session_windows": {
+                    "w1:p1": [
+                        {"kind":"five_hour","used_percent":53.0,"remaining_percent":47.0,"source_label":"g5h"}
+                    ]
+                }
+            },
+            "payload": {"session_id": "w1:p1"}
+        });
+        std::fs::write(
+            directory.path().join("agy-statusline.observation.json"),
+            observation.to_string(),
+        )
+        .unwrap();
+        let displayed = provider_snapshot_for_display(&cache, Provider::Agy)
+            .unwrap()
+            .unwrap();
+        assert_eq!(displayed.account_id, None);
+        assert!(displayed.usable_for_account(None, None));
         assert_eq!(
-            own.iter()
-                .map(UsageWindow::display_label)
-                .collect::<Vec<_>>(),
-            ["g7d", "c5h", "c7d"]
-        );
-        assert_eq!(
-            fetched.snapshot.session_windows.get("w1:p2").unwrap()[0].display_label(),
-            "gem"
+            displayed
+                .windows_for_session(Some("w1:p1"))
+                .first()
+                .unwrap()
+                .used_percent,
+            53.0
         );
     }
 

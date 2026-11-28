@@ -16,7 +16,7 @@ const MAX_METADATA_TOKENS: usize = 16;
 /// not free: it is compared on every refresh and it competes for Herdr's
 /// 16-token report budget. Add a name here only together with the field that
 /// fills it.
-const METADATA_TOKEN_NAMES: [&str; 53] = [
+const METADATA_TOKEN_NAMES: [&str; 61] = [
     "quota_group",
     "quota_pad",
     "quota_icon",
@@ -49,6 +49,14 @@ const METADATA_TOKEN_NAMES: [&str; 53] = [
     "quota_month_warning",
     "quota_month_danger",
     "quota_month_unknown",
+    "quota_pool_normal",
+    "quota_pool_warning",
+    "quota_pool_danger",
+    "quota_pool_unknown",
+    "quota_pool_b_normal",
+    "quota_pool_b_warning",
+    "quota_pool_b_danger",
+    "quota_pool_b_unknown",
     "quota_share_5h_normal",
     "quota_share_5h_warning",
     "quota_share_5h_danger",
@@ -117,7 +125,7 @@ const ACCOUNT_QUOTA_TOKEN_NAMES: [&str; 16] = [
 /// The subset of [`METADATA_TOKEN_NAMES`] whose value comes from the cached
 /// quota windows and nothing else. [`quota_rows_have_drifted`] compares these,
 /// so a name added here must be one a snapshot alone can render.
-const QUOTA_WINDOW_TOKEN_NAMES: [&str; 17] = [
+const QUOTA_WINDOW_TOKEN_NAMES: [&str; 25] = [
     "quota_5h_normal",
     "quota_5h_warning",
     "quota_5h_danger",
@@ -134,6 +142,14 @@ const QUOTA_WINDOW_TOKEN_NAMES: [&str; 17] = [
     "quota_month_warning",
     "quota_month_danger",
     "quota_month_unknown",
+    "quota_pool_normal",
+    "quota_pool_warning",
+    "quota_pool_danger",
+    "quota_pool_unknown",
+    "quota_pool_b_normal",
+    "quota_pool_b_warning",
+    "quota_pool_b_danger",
+    "quota_pool_b_unknown",
     HEADROOM_TOKEN,
 ];
 /// Names a pane may still carry from an older build of this plugin. They are
@@ -2325,6 +2341,18 @@ fn desired_tokens(
         &values.quota_month,
         values.quota_month_severity,
     );
+    insert_severity_token(
+        &mut tokens,
+        "quota_pool",
+        &values.quota_pool,
+        values.quota_pool_severity,
+    );
+    insert_severity_token(
+        &mut tokens,
+        "quota_pool_b",
+        &values.quota_pool_b,
+        values.quota_pool_b_severity,
+    );
     insert_optional_token(&mut tokens, "quota_topic", topic);
     if let Some(error) = &values.quota_error {
         tokens.insert("quota_error".to_string(), error.clone());
@@ -2758,6 +2786,7 @@ fn metadata_report_names(
                 && !is_icon
                 && !ROWS_THAT_MUST_NOT_LAG.contains(name)
                 && !name.starts_with("quota_share_")
+                && !is_visible_quota_token(name)
         }) else {
             break;
         };
@@ -2766,6 +2795,15 @@ fn metadata_report_names(
     names.truncate(active_capacity);
     names.extend(cleanup_names);
     names
+}
+
+/// A sidebar quota row. Dropping one to fit Herdr's report budget hides a
+/// number the user can see. Headroom and, only after that, the blank nest gap
+/// are the names a tight report can skip.
+fn is_visible_quota_token(name: &str) -> bool {
+    ["quota_5h_", "quota_week_", "quota_month_", "quota_pool_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 fn week_style_base(quota_5h: &str, quota_context: &str) -> &'static str {
@@ -4997,6 +5035,61 @@ mod tests {
         };
         let names = metadata_report_names(&pane, &desired);
         assert!(names.len() <= MAX_METADATA_TOKENS, "{names:?}");
+    }
+
+    /// Five Agy buckets on a Space head name two more rows than Claude. The
+    /// report still fits, and it gives up the hidden headroom token before any
+    /// visible quota row.
+    #[test]
+    fn an_agy_head_keeps_every_pool_row_inside_the_metadata_cap() {
+        let mut desired = BTreeMap::new();
+        for name in [
+            "quota_group",
+            "quota_icon",
+            "quota_provider",
+            "quota_provider_model",
+            "quota_context_normal",
+            "quota_cache",
+            "quota_topic",
+            "quota_5h_normal",
+            "quota_week_normal",
+            "quota_month_normal",
+            "quota_pool_normal",
+            "quota_pool_b_danger",
+            "quota_headroom",
+            "quota_stack",
+            "quota_nest_gap",
+        ] {
+            desired.insert(name.to_string(), "x".to_string());
+        }
+        let pane = AgentPane {
+            pane_id: "w1:p1".to_string(),
+            workspace_id: "w1".to_string(),
+            cwd: String::new(),
+            title: String::new(),
+            harness: Harness::Agy,
+            session: None,
+            session_summary: String::new(),
+            topic: String::new(),
+            tokens: BTreeMap::new(),
+            status: AgentStatus::Idle,
+            focused: false,
+            state_change_seq: 0,
+        };
+        let names = metadata_report_names(&pane, &desired);
+        assert!(names.len() <= MAX_METADATA_TOKENS, "{names:?}");
+        for required in [
+            "quota_5h_normal",
+            "quota_week_normal",
+            "quota_month_normal",
+            "quota_pool_normal",
+            "quota_pool_b_danger",
+            "quota_icon",
+            "quota_icon_working",
+            "quota_icon_done",
+        ] {
+            assert!(names.contains(&required), "missing {required} in {names:?}");
+        }
     }
 
     #[test]

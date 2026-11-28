@@ -3,6 +3,7 @@ use crate::model::{Provider, ProviderSnapshot, ResetAt, UsageWindow, WindowKind}
 use crate::providers::statusline::{parse_context, parse_model};
 use crate::providers::ProviderError;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 /// Spellings whose value is already a `0..=1` fraction.
@@ -15,7 +16,9 @@ const GEMINI_WEEKLY_KEYS: [&str; 1] = ["gemini-weekly"];
 const GEMINI_ARGON_WEEKLY_KEYS: [&str; 1] = ["gemini-argon-wtu-weekly"];
 const THIRD_PARTY_FIVE_HOUR_KEYS: [&str; 1] = ["3p-5h"];
 const THIRD_PARTY_WEEKLY_KEYS: [&str; 1] = ["3p-weekly"];
-/// The sidebar has three window rows. Pools fill them in this order.
+/// The shared sidebar has three window rows. Further Agy buckets use the
+/// pool rows, in this same pool order, so a fourth or fifth reading is not
+/// dropped to fit the shared slots.
 const SIDEBAR_SLOTS: [WindowKind; 3] = [
     WindowKind::FiveHour,
     WindowKind::Weekly,
@@ -34,26 +37,67 @@ enum Pool {
 #[derive(Clone)]
 struct Reading {
     pool: Pool,
-    /// The bucket's own period. The sidebar slot this reading lands in is
-    /// separate: three pools share three rows, so a weekly bucket can sit
-    /// in the first row.
+    /// The bucket's own period. The first three readings also occupy the
+    /// shared sidebar slots, so a weekly bucket can sit in the five-hour row.
+    /// Its real period stays on `duration_seconds` and in the label.
     period: WindowKind,
     window: UsageWindow,
+}
+
+/// Digest of the Antigravity account named by a statusLine `email`.
+///
+/// The address itself is not stored. Two panes with the same digest are one
+/// login and show one reading. A payload with no email has no digest.
+pub fn account_digest(email: &str) -> Option<String> {
+    let email = email.trim();
+    if !email.contains('@') {
+        return None;
+    }
+    let email = email.to_lowercase();
+    let digest = Sha256::new()
+        .chain_update(b"agy\0")
+        .chain_update(email.as_bytes())
+        .finalize();
+    Some(format!("agy:{digest:x}"))
+}
+
+/// The account digest carried on a statusLine payload, when it names one.
+pub fn account_digest_from_payload(value: &Value) -> Option<String> {
+    value
+        .get("email")
+        .and_then(Value::as_str)
+        .and_then(account_digest)
+}
+
+/// Record the login this statusLine belongs to. The address is hashed and
+/// dropped. A missing email leaves whatever session stamp the snapshot
+/// already has.
+///
+/// The digest stays in `session_accounts`. `account_id` is the credential
+/// login other providers use, and Agy has none: `current_account_gate`
+/// returns nothing, so a digest stored there reads as a switched account
+/// and the sidebar drops every window.
+pub fn stamp_account(snapshot: &mut ProviderSnapshot, value: &Value, session_id: Option<&str>) {
+    snapshot.account_id = None;
+    let Some(digest) = account_digest_from_payload(value) else {
+        return;
+    };
+    if let Some(session_id) = session_id.filter(|session_id| !session_id.is_empty()) {
+        snapshot
+            .session_accounts
+            .insert(session_id.to_string(), digest);
+    }
 }
 
 /// Parse the quota object emitted by Agy/Antigravity's statusLine JSON.
 ///
 /// The payload carries one account's pools side by side. The active model
-/// does not choose which pool is shown: a Carbon pane and a Claude pane on
-/// the same login draw down different pools, and hiding the other one is
-/// how a Pro account lost Argon or Claude. Up to three rows are published,
-/// in pool order Gemini, Argon, Claude. Each pool first contributes the
-/// bucket with the least remaining allowance. A spare row then shows a
-/// weekly bucket that pass left out, so Claude's week is not dropped while
-/// Gemini still has a second period. A row that is still empty after that
-/// keeps the next period in pool order. Labels stay three characters:
-/// `gem` / `arn` / `cla` for a pool's only row, and `g5h` / `g7d` / `c5h` /
-/// `c7d` when that row has to be told apart from another period on screen.
+/// does not choose which pool is shown. Every bucket the statusLine sent is
+/// published, in pool order Gemini, Argon, Claude, and within a pool the
+/// shorter period first. A pool with one row is `gem` / `arn` / `cla`. A
+/// pool with both periods is `g5h` / `g7d` or `c5h` / `c7d`. The first three
+/// readings use the shared sidebar slots. The fourth and fifth use the Agy
+/// pool rows. Nothing is dropped to fit three rows.
 pub fn parse_statusline(
     value: &Value,
     fetched_at_unix: u64,
@@ -105,7 +149,7 @@ fn sidebar_windows(
     quota: &serde_json::Map<String, Value>,
     fetched_at_unix: u64,
 ) -> std::result::Result<Vec<UsageWindow>, ProviderError> {
-    let mut pools = Vec::new();
+    let mut readings = Vec::new();
     for (pool, buckets) in [
         (
             Pool::Gemini,
@@ -128,7 +172,6 @@ fn sidebar_windows(
             .as_slice(),
         ),
     ] {
-        let mut readings = Vec::new();
         for (period, keys) in buckets {
             if let Some(window) = parse_window(quota, *period, keys, fetched_at_unix)? {
                 readings.push(Reading {
@@ -138,113 +181,43 @@ fn sidebar_windows(
                 });
             }
         }
-        if !readings.is_empty() {
-            pools.push(readings);
-        }
     }
 
-    let mut chosen: Vec<Reading> = Vec::new();
-    for readings in &pools {
-        if let Some(reading) = tightest(readings) {
-            chosen.push(reading.clone());
-        }
-        if chosen.len() == SIDEBAR_SLOTS.len() {
-            break;
-        }
-    }
-    if chosen.len() < SIDEBAR_SLOTS.len() {
-        // The first pass can spend Claude's only row on the 5h bucket. The
-        // spare row belongs to the weekly that pass skipped, ahead of a
-        // second period from a pool whose week is already on screen.
-        while chosen.len() < SIDEBAR_SLOTS.len() {
-            let Some(reading) = pools
-                .iter()
-                .flatten()
-                .filter(|reading| {
-                    reading.period == WindowKind::Weekly && !already_chosen(&chosen, reading)
-                })
-                .min_by(|left, right| tighter(left, right))
-            else {
-                break;
-            };
-            chosen.push(reading.clone());
+    let mut gemini_rows = 0usize;
+    let mut argon_rows = 0usize;
+    let mut claude_rows = 0usize;
+    for reading in &readings {
+        match reading.pool {
+            Pool::Gemini => gemini_rows += 1,
+            Pool::Argon => argon_rows += 1,
+            Pool::Claude => claude_rows += 1,
         }
     }
-    if chosen.len() < SIDEBAR_SLOTS.len() {
-        for readings in &pools {
-            for reading in readings {
-                if already_chosen(&chosen, reading) {
-                    continue;
-                }
-                chosen.push(reading.clone());
-                if chosen.len() == SIDEBAR_SLOTS.len() {
-                    break;
-                }
-            }
-            if chosen.len() == SIDEBAR_SLOTS.len() {
-                break;
-            }
-        }
-    }
-
-    let beside_shorter = chosen
-        .iter()
-        .any(|reading| reading.period == WindowKind::FiveHour);
-    Ok(chosen
-        .iter()
+    let rows_for_pool = |pool: Pool| match pool {
+        Pool::Gemini => gemini_rows,
+        Pool::Argon => argon_rows,
+        Pool::Claude => claude_rows,
+    };
+    Ok(readings
+        .into_iter()
         .enumerate()
         .map(|(index, reading)| {
-            let rows_for_pool = chosen
-                .iter()
-                .filter(|other| other.pool == reading.pool)
-                .count();
-            let mut window = reading.window.clone();
-            window.kind = SIDEBAR_SLOTS[index];
+            let mut window = reading.window;
+            if let Some(slot) = SIDEBAR_SLOTS.get(index) {
+                window.kind = *slot;
+            }
             window.with_source_window(
-                row_label(reading.pool, rows_for_pool, reading.period, beside_shorter),
+                row_label(reading.pool, rows_for_pool(reading.pool), reading.period),
                 Some(reading.period.duration_seconds()),
             )
         })
         .collect())
 }
 
-fn already_chosen(chosen: &[Reading], reading: &Reading) -> bool {
-    chosen
-        .iter()
-        .any(|existing| existing.pool == reading.pool && existing.period == reading.period)
-}
-
-/// The bucket that runs out first. Equal remaining prefers the shorter
-/// period, which resets sooner.
-fn tightest(readings: &[Reading]) -> Option<&Reading> {
-    readings.iter().min_by(|left, right| tighter(left, right))
-}
-
-fn tighter(left: &Reading, right: &Reading) -> std::cmp::Ordering {
-    left.window
-        .remaining_percent
-        .total_cmp(&right.window.remaining_percent)
-        .then(period_rank(left.period).cmp(&period_rank(right.period)))
-}
-
-fn period_rank(period: WindowKind) -> u8 {
-    match period {
-        WindowKind::FiveHour => 0,
-        WindowKind::Weekly => 1,
-        WindowKind::Monthly => 2,
-    }
-}
-
-fn row_label(
-    pool: Pool,
-    rows_for_pool: usize,
-    period: WindowKind,
-    beside_shorter: bool,
-) -> &'static str {
-    // A lone weekly sitting next to a 5h row has to say `g7d` / `c7d`. The
-    // pool name is only enough when every row on screen is that pool's one
-    // bucket, which is the Pro case (`gem` / `arn` / `cla`).
-    let period_label = rows_for_pool > 1 || (beside_shorter && period != WindowKind::FiveHour);
+fn row_label(pool: Pool, rows_for_pool: usize, period: WindowKind) -> &'static str {
+    // One row for the pool can keep the pool name. Two periods have to say
+    // which one, or a 5h and a week of the same pool look like duplicates.
+    let period_label = rows_for_pool > 1;
     match (pool, period_label, period) {
         (Pool::Gemini, false, _) => "gem",
         (Pool::Gemini, _, WindowKind::Weekly) => "g7d",
@@ -489,12 +462,13 @@ mod tests {
         });
         let snapshot = parse_statusline(&value, 1).unwrap();
         assert_eq!(snapshot.provider, Provider::Agy);
-        // Weekly Gemini leads. Claude's 5h is tighter than its week, so the
-        // spare row is that week rather than Gemini's looser 5h.
-        assert_rows(&snapshot, &[("g7d", 80.0), ("c5h", 72.0), ("c7d", 91.0)]);
+        assert_rows(
+            &snapshot,
+            &[("g5h", 99.69), ("g7d", 80.0), ("c5h", 72.0), ("c7d", 91.0)],
+        );
         assert_eq!(
             snapshot.window(WindowKind::FiveHour).unwrap().resets_at,
-            Some(ResetAt::from_unix_seconds(1_787_400_000))
+            ResetAt::parse_rfc3339("2026-08-15T12:00:00Z")
         );
     }
 
@@ -618,14 +592,36 @@ mod tests {
             let snapshot = parse_statusline(&value, 0).unwrap();
             assert_rows(
                 &snapshot,
-                &[("gem", 94.77867), ("arn", 54.64704), ("cla", 49.97628)],
+                &[
+                    ("g5h", 100.0),
+                    ("g7d", 94.77867),
+                    ("arn", 54.64704),
+                    ("c5h", 100.0),
+                    ("c7d", 49.97628),
+                ],
             );
-            let gemini = snapshot.window(WindowKind::FiveHour).unwrap();
+            let gemini_week = snapshot
+                .windows
+                .iter()
+                .find(|window| window.display_label() == "g7d")
+                .unwrap();
             assert_eq!(
-                gemini.duration_seconds,
+                gemini_week.duration_seconds,
                 Some(WindowKind::Weekly.duration_seconds())
             );
-            assert_eq!(gemini.resets_at, Some(ResetAt::from_unix_seconds(371488)));
+            assert_eq!(
+                gemini_week.resets_at,
+                Some(ResetAt::from_unix_seconds(371488))
+            );
+            let claude_five_hour = snapshot
+                .windows
+                .iter()
+                .find(|window| window.display_label() == "c5h")
+                .unwrap();
+            assert_eq!(
+                claude_five_hour.duration_seconds,
+                Some(WindowKind::FiveHour.duration_seconds())
+            );
         }
     }
 
@@ -649,7 +645,12 @@ mod tests {
             let snapshot = parse_statusline(&value, 0).unwrap();
             assert_rows(
                 &snapshot,
-                &[("g5h", 68.758285), ("cla", 100.0), ("g7d", 92.18957)],
+                &[
+                    ("g5h", 68.758285),
+                    ("g7d", 92.18957),
+                    ("c5h", 100.0),
+                    ("c7d", 100.0),
+                ],
             );
         }
     }
@@ -664,9 +665,7 @@ mod tests {
             }
         });
         let snapshot = parse_statusline(&value, 0).unwrap();
-        // Weekly is the tighter Gemini bucket, so it leads. Both periods
-        // still have a row when Argon is not in the payload.
-        assert_rows(&snapshot, &[("g7d", 85.0), ("g5h", 100.0)]);
+        assert_rows(&snapshot, &[("g5h", 100.0), ("g7d", 85.0)]);
     }
 
     #[test]
@@ -680,7 +679,7 @@ mod tests {
             }
         });
         let snapshot = parse_statusline(&value, 0).unwrap();
-        assert_rows(&snapshot, &[("g7d", 85.0), ("arn", 46.0), ("g5h", 90.0)]);
+        assert_rows(&snapshot, &[("g5h", 90.0), ("g7d", 85.0), ("arn", 46.0)]);
     }
 
     #[test]
@@ -708,7 +707,12 @@ mod tests {
         let snapshot = parse_statusline(&value, 0).unwrap();
         assert_rows(
             &snapshot,
-            &[("g7d", 63.42774), ("c5h", 100.0), ("c7d", 100.0)],
+            &[
+                ("g5h", 85.21118),
+                ("g7d", 63.42774),
+                ("c5h", 100.0),
+                ("c7d", 100.0),
+            ],
         );
     }
 
@@ -724,7 +728,10 @@ mod tests {
             }
         });
         let snapshot = parse_statusline(&value, 0).unwrap();
-        assert_rows(&snapshot, &[("g7d", 86.0), ("c5h", 70.0), ("c7d", 88.0)]);
+        assert_rows(
+            &snapshot,
+            &[("g5h", 96.0), ("g7d", 86.0), ("c5h", 70.0), ("c7d", 88.0)],
+        );
     }
 
     #[test]
@@ -739,7 +746,10 @@ mod tests {
             }
         });
         let snapshot = parse_statusline(&value, 0).unwrap();
-        assert_rows(&snapshot, &[("g5h", 0.0), ("cla", 52.0), ("g7d", 80.0)]);
+        assert_rows(
+            &snapshot,
+            &[("g5h", 0.0), ("g7d", 80.0), ("c5h", 52.0), ("c7d", 84.0)],
+        );
         assert!(snapshot
             .windows
             .iter()
@@ -824,6 +834,32 @@ mod tests {
             0
         )
         .is_err());
+    }
+
+    #[test]
+    fn account_digest_hashes_the_email_and_does_not_keep_it() {
+        let digest = account_digest("Person@Example.com").unwrap();
+        assert_eq!(digest, account_digest("  person@example.com ").unwrap());
+        assert_eq!(
+            digest,
+            "agy:561cd3e62b22c3952034782f4a74cd60f851d4d207ab0f40359aef287a536a80"
+        );
+        assert!(account_digest("").is_none());
+        assert!(account_digest("not-an-email").is_none());
+        assert!(!digest.contains('@'));
+        assert!(digest.starts_with("agy:"));
+
+        let mut snapshot = ProviderSnapshot::new(Provider::Agy, Vec::new(), 1)
+            .session_local()
+            .with_account_id(Some(digest.clone()));
+        stamp_account(
+            &mut snapshot,
+            &json!({"email": "Person@Example.com"}),
+            Some("w1:p1"),
+        );
+        assert_eq!(snapshot.account_id, None);
+        assert!(snapshot.usable_for_account(None, None));
+        assert_eq!(snapshot.session_accounts.get("w1:p1"), Some(&digest));
     }
 
     fn assert_rows(snapshot: &ProviderSnapshot, rows: &[(&str, f64)]) {
