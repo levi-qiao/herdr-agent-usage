@@ -8,7 +8,7 @@ use crate::herdr::{
     PaneQuotaUpdate, PaneTokens, PanelOrder, PayerEvidence, QuotaGroups, STACK_TOKEN,
 };
 use crate::model::{
-    BillingTarget, CredentialScope, Harness, Provider, ProviderSnapshot, Resolution,
+    BillingTarget, CodexHome, CredentialScope, Harness, Provider, ProviderSnapshot, Resolution,
 };
 use crate::omp::OmpEvidence;
 use crate::opencode::OpenCodePaths;
@@ -945,6 +945,11 @@ fn handle_named_pane(
         }
     }
     let row = publish_row(cache);
+    // The sibling pass below reads this same inventory. Take it first so the
+    // home snapshot is written with every visible session, before the
+    // debounce marker makes a later pass keep the short list.
+    let inventory = panes_for_vendor_rows(&panes);
+    let home_sessions = codex_home_sessions(&inventory);
     let tokens = resolved_pane_tokens(
         cache,
         &mut panes[0],
@@ -952,6 +957,7 @@ fn handle_named_pane(
         CacheStore::now_unix(),
         row,
         false,
+        &home_sessions,
     )?
     .unwrap_or(PaneTokens {
         pane_id: panes[0].pane_id.clone(),
@@ -967,7 +973,8 @@ fn handle_named_pane(
     // what makes the alert land at the end of the turn that spent the quota
     // rather than at the next poll.
     notify_low_quota(cache, &tokens);
-    sync_vendor_row_siblings(cache, row, &mut tokens, &mut panes)?;
+    let inventory = overlay_live_panes(inventory, &panes);
+    sync_vendor_row_siblings(cache, row, &mut tokens, &mut panes, &inventory)?;
     // Completion colour must land even if this pane is scrolled: the scroll
     // guard exists to protect reading transcript, not to leave a stale glyph.
     publish_status_icons(&panes, &tokens, CacheStore::now_millis(), row)
@@ -1102,6 +1109,29 @@ fn apply_session_summary(pane: &mut AgentPane, summary: &str) {
     }
 }
 
+/// Session ids of the visible Codex panes on each non-canonical home.
+///
+/// One home's snapshot serves every pane on it and `thread/list` is capped,
+/// so its refresh names all of them, as the canonical collector does.
+type HomeSessions = BTreeMap<std::path::PathBuf, Vec<String>>;
+
+fn codex_home_sessions(panes: &[AgentPane]) -> HomeSessions {
+    let mut sessions = HomeSessions::new();
+    for pane in panes.iter().filter(|pane| pane.harness == Harness::Codex) {
+        let CodexHome::Other(home) = &pane.codex_home else {
+            continue;
+        };
+        let ids = sessions.entry(home.clone()).or_default();
+        if let Some(id) = pane.session.as_ref().and_then(|session| session.id()) {
+            if !ids.iter().any(|known| known == id) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    sessions
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolved_pane_tokens(
     cache: &CacheStore,
     pane: &mut AgentPane,
@@ -1109,6 +1139,7 @@ fn resolved_pane_tokens(
     now: u64,
     row: RowStyle,
     force: bool,
+    home_sessions: &HomeSessions,
 ) -> Result<Option<PaneTokens>> {
     let route::ResolvedPane {
         resolution,
@@ -1125,6 +1156,11 @@ fn resolved_pane_tokens(
             if target.credential_scope == CredentialScope::OMP_STORE =>
         {
             omp_quota(cache, &target, omp.as_ref(), now, row, force)
+        }
+        Resolution::Subscription(target)
+            if target.credential_scope == CredentialScope::CODEX_HOME =>
+        {
+            codex_home_quota(cache, &target, pane, now, row, force, home_sessions)?
         }
         Resolution::Subscription(target) => {
             if let Some(provider) = target.original_provider() {
@@ -1176,6 +1212,13 @@ fn resolved_pane_tokens(
         // rendering an icon with no rows: an omp or Pi pane whose transcript
         // is not there yet, or one whose agent was started before Herdr's
         // integration for it existed and so was never given a session.
+        // The login of this Codex process could not be read. Neither its
+        // own nor the plugin's quota is proved, so the pane keeps its rows.
+        Resolution::Indeterminate
+            if pane.harness == Harness::Codex && pane.codex_home == CodexHome::Unknown =>
+        {
+            None
+        }
         Resolution::Indeterminate => {
             // An OpenCode pane that has not started a session cannot name its
             // backend yet. With a console login on disk the account meters are
@@ -1206,6 +1249,77 @@ fn resolved_pane_tokens(
         context,
         show_account_quota: true,
     }))
+}
+
+/// Quota for a Codex pane whose process runs with another `CODEX_HOME`.
+///
+/// One app-server request per debounce window per home, cached apart from the
+/// canonical Codex snapshot and accepted only for that home's current login.
+fn codex_home_quota(
+    cache: &CacheStore,
+    target: &BillingTarget,
+    pane: &AgentPane,
+    now: u64,
+    row: RowStyle,
+    force: bool,
+    home_sessions: &HomeSessions,
+) -> Result<Option<PaneQuotaUpdate>> {
+    let CodexHome::Other(home) = &pane.codex_home else {
+        return Ok(None);
+    };
+    if BillingTarget::codex_home(home) != *target {
+        return Ok(None);
+    }
+    let auth = home.join("auth.json");
+    let account = codex::account_id_from_auth(&auth);
+    let mtime = CacheStore::file_mtime_unix(&auth);
+    let session_id = pane.session.as_ref().and_then(|session| session.id());
+    let mut snapshot = cache.load_target(target)?;
+    let debounced = cache.should_debounce_target(target, now, 60)?;
+    if !debounce_reuses_snapshot(
+        force,
+        debounced,
+        snapshot.as_ref(),
+        account.as_deref(),
+        mtime,
+        now,
+    ) {
+        let mut session_ids = home_sessions.get(home).cloned().unwrap_or_default();
+        if let Some(id) = session_id.filter(|id| !session_ids.iter().any(|known| known == id)) {
+            session_ids.push(id.to_string());
+        }
+        if let Some(fresh) = refresh_codex_home(cache, target, home, &session_ids, now) {
+            snapshot = Some(fresh);
+        }
+    }
+    let usable = snapshot
+        .as_ref()
+        .filter(|snapshot| snapshot.usable_for_account(account.as_deref(), mtime));
+    Ok(tokens_for_loaded_snapshot(
+        Provider::Codex,
+        snapshot.as_ref(),
+        usable,
+        now,
+        session_id,
+        row,
+    )
+    .map(|values| PaneQuotaUpdate::Replace(Box::new(values))))
+}
+
+/// A failed request keeps the last snapshot; the marker is written first so
+/// it is not retried on every event.
+fn refresh_codex_home(
+    cache: &CacheStore,
+    target: &BillingTarget,
+    home: &std::path::Path,
+    session_ids: &[String],
+    now: u64,
+) -> Option<ProviderSnapshot> {
+    let _lease = cache.try_lock_target_refresh(target).ok()??;
+    cache.mark_refresh_target(target, now).ok()?;
+    let snapshot = codex::fetch_for_sessions_in_home(home, session_ids).ok()?;
+    cache.save_target(target, &snapshot).ok()?;
+    Some(snapshot)
 }
 
 /// Quota for an omp pane, from omp's own usage layer.
@@ -1566,6 +1680,8 @@ fn refresh_provider(
     let session_ids = panes
         .iter()
         .filter(|pane| pane.harness.billing() == Some(provider))
+        // Another home's thread is not on this login's `thread/list`.
+        .filter(|pane| !matches!(pane.codex_home, CodexHome::Other(_)))
         .filter_map(|pane| {
             pane.session
                 .as_ref()
@@ -1849,6 +1965,11 @@ fn publish_resolved(
     let now = CacheStore::now_unix();
     let row = publish_row(cache);
     let mut refreshed_targets = Vec::new();
+    // `panes` may be one workspace. The shared home snapshot still has to
+    // name every visible session, or a sibling outside this pass falls off
+    // the capped `thread/list` page for the whole debounce.
+    let inventory = panes_for_vendor_rows(panes);
+    let home_sessions = codex_home_sessions(&inventory);
     for pane in panes.iter_mut() {
         let resolved = route::resolve_with_identity(pane);
         let force_target = if let Resolution::Subscription(target) = &resolved.resolution {
@@ -1859,20 +1980,28 @@ fn publish_resolved(
             false
         };
         tokens.push(
-            resolved_pane_tokens(cache, pane, resolved, now, row, force_target)?.unwrap_or(
-                PaneTokens {
-                    pane_id: pane.pane_id.clone(),
-                    quota: PaneQuotaUpdate::Preserve,
-                    identity: None,
-                    context: None,
-                    show_account_quota: true,
-                },
-            ),
+            resolved_pane_tokens(
+                cache,
+                pane,
+                resolved,
+                now,
+                row,
+                force_target,
+                &home_sessions,
+            )?
+            .unwrap_or(PaneTokens {
+                pane_id: pane.pane_id.clone(),
+                quota: PaneQuotaUpdate::Preserve,
+                identity: None,
+                context: None,
+                show_account_quota: true,
+            }),
         );
     }
     notify_low_quota(cache, &tokens);
     let mut publish_panes = panes.to_vec();
-    sync_vendor_row_siblings(cache, row, &mut tokens, &mut publish_panes)?;
+    let inventory = overlay_live_panes(inventory, &publish_panes);
+    sync_vendor_row_siblings(cache, row, &mut tokens, &mut publish_panes, &inventory)?;
     if allow_icon_while_scrolled {
         publish_pane_tokens_with_scrolled_icons(
             &publish_panes,
@@ -1885,12 +2014,10 @@ fn publish_resolved(
     }
 }
 
-/// Overlay this pass's fresher focus/status onto the full agent list so an
-/// event that names one pane still sees same-space siblings.
-fn panes_for_vendor_rows(live: &[AgentPane]) -> Vec<AgentPane> {
-    let Ok(mut inventory) = list_agent_panes() else {
-        return live.to_vec();
-    };
+/// Overlay this pass's fresher focus, status, and session onto an inventory
+/// read. An empty inventory is a failed or vacant list: the pass itself is
+/// all that is known.
+fn overlay_live_panes(mut inventory: Vec<AgentPane>, live: &[AgentPane]) -> Vec<AgentPane> {
     if inventory.is_empty() {
         return live.to_vec();
     }
@@ -1907,6 +2034,15 @@ fn panes_for_vendor_rows(live: &[AgentPane]) -> Vec<AgentPane> {
     inventory
 }
 
+/// Overlay this pass's fresher focus/status onto the full agent list so an
+/// event that names one pane still sees same-space siblings.
+fn panes_for_vendor_rows(live: &[AgentPane]) -> Vec<AgentPane> {
+    match list_agent_panes() {
+        Ok(inventory) => overlay_live_panes(inventory, live),
+        Err(_) => live.to_vec(),
+    }
+}
+
 /// Mark the current pass, then republish same-Space extras whose account
 /// windows still disagree with the representative. An event that only names
 /// one Grok would otherwise leave a sibling showing duplicate 5h/7d/30d.
@@ -1920,25 +2056,27 @@ fn sync_vendor_row_siblings(
     row: RowStyle,
     tokens: &mut Vec<PaneTokens>,
     panes: &mut Vec<AgentPane>,
+    inventory: &[AgentPane],
 ) -> Result<()> {
-    let inventory = panes_for_vendor_rows(panes);
+    let home_sessions = codex_home_sessions(inventory);
     let order = crate::herdr::panel_order();
     let enabled = AgentSelection::from_args_or_env(&[]);
     let now = CacheStore::now_unix();
-    for mut pane in left_behind_panes(&inventory, panes, order) {
+    for mut pane in left_behind_panes(inventory, panes, order) {
         if !enabled.contains(&pane.harness) {
             continue;
         }
         let resolved = route::resolve_with_identity(&pane);
-        let Some(pane_tokens) = resolved_pane_tokens(cache, &mut pane, resolved, now, row, false)?
+        let Some(pane_tokens) =
+            resolved_pane_tokens(cache, &mut pane, resolved, now, row, false, &home_sessions)?
         else {
             continue;
         };
         panes.push(pane);
         tokens.push(pane_tokens);
     }
-    mark_one_quota_row_per_vendor(tokens, &inventory, order);
-    for extra in vendor_row_sync_extras(tokens, &inventory, order) {
+    mark_one_quota_row_per_vendor(tokens, inventory, order);
+    for extra in vendor_row_sync_extras(tokens, inventory, order) {
         if let Some(pane) = inventory
             .iter()
             .find(|pane| pane.pane_id == extra.pane_id)
@@ -2390,6 +2528,153 @@ mod tests {
     };
     use tempfile::tempdir;
 
+    fn codex_test_pane(id: &str, home: CodexHome, session: Option<&str>) -> AgentPane {
+        let mut pane = test_pane(id, Harness::Codex);
+        pane.codex_home = home;
+        pane.session = session.map(|value| crate::herdr::AgentSession {
+            kind: Some("id".to_string()),
+            value: value.to_string(),
+        });
+        pane
+    }
+
+    #[test]
+    fn an_unreadable_codex_home_keeps_the_rows_the_pane_already_shows() {
+        let directory = tempdir().unwrap();
+        let cache = CacheStore::new(directory.path().join("state"));
+        let mut pane = codex_test_pane("w1:p9", CodexHome::Unknown, None);
+        pane.tokens
+            .insert("quota_5h_normal".to_string(), "5h 40%".to_string());
+        let resolved = route::resolve_with_identity(&pane);
+        assert_eq!(resolved.resolution, Resolution::Indeterminate);
+        let published = resolved_pane_tokens(
+            &cache,
+            &mut pane,
+            resolved,
+            CacheStore::now_unix(),
+            RowStyle::default(),
+            false,
+            &HomeSessions::new(),
+        )
+        .unwrap();
+        // Not cleared, and not replaced with the plugin's own Codex login.
+        assert!(published.is_none(), "{published:?}");
+    }
+
+    #[test]
+    fn a_codex_home_pane_shows_that_homes_login_and_not_the_canonical_one() {
+        let directory = tempdir().unwrap();
+        let home = directory.path().join("codex-alt");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("auth.json"),
+            r#"{"tokens":{"account_id":"acct-alt","access_token":"secret"}}"#,
+        )
+        .unwrap();
+        let cache = CacheStore::new(directory.path().join("state"));
+        let target = BillingTarget::codex_home(&home);
+        let now = CacheStore::now_unix();
+        let alt = ProviderSnapshot::new(
+            Provider::Codex,
+            vec![UsageWindow::new(WindowKind::FiveHour, 75.0, None).unwrap()],
+            now,
+        )
+        .with_account_id(Some("acct-alt".to_string()));
+        cache.save_target(&target, &alt).unwrap();
+        let canonical = ProviderSnapshot::new(
+            Provider::Codex,
+            vec![UsageWindow::new(WindowKind::FiveHour, 10.0, None).unwrap()],
+            now,
+        );
+        cache.save(&canonical).unwrap();
+        // A just-attempted refresh keeps this test off the network.
+        cache.mark_refresh_target(&target, now).unwrap();
+
+        let mut pane = codex_test_pane("w1:p9", CodexHome::Other(home.clone()), None);
+        let resolved = route::resolve_with_identity(&pane);
+        assert_eq!(resolved.resolution, Resolution::Subscription(target));
+        let published = resolved_pane_tokens(
+            &cache,
+            &mut pane,
+            resolved,
+            now,
+            RowStyle::default(),
+            false,
+            &HomeSessions::new(),
+        )
+        .unwrap()
+        .expect("the home's cached quota publishes");
+        let PaneQuotaUpdate::Replace(values) = published.quota else {
+            panic!("expected replaced quota, got {:?}", published.quota);
+        };
+        assert!(values.quota_5h.contains("25%"), "{}", values.quota_5h);
+    }
+
+    #[test]
+    fn a_homes_refresh_names_every_visible_session_on_that_home() {
+        let alt = CodexHome::Other("/u/.codex-alt".into());
+        let work = CodexHome::Other("/u/.codex-work".into());
+        let panes = vec![
+            codex_test_pane("w1:p1", alt.clone(), Some("alt-1")),
+            codex_test_pane("w1:p2", CodexHome::Canonical, Some("canonical")),
+            codex_test_pane("w1:p3", alt.clone(), Some("alt-2")),
+            codex_test_pane("w1:p4", work, None),
+            codex_test_pane("w1:p5", CodexHome::Unknown, Some("unknown")),
+            codex_test_pane("w1:p6", alt, Some("alt-1")),
+        ];
+        let sessions = codex_home_sessions(&panes);
+        assert_eq!(
+            sessions,
+            HomeSessions::from([
+                (
+                    "/u/.codex-alt".into(),
+                    vec!["alt-1".to_string(), "alt-2".to_string()]
+                ),
+                ("/u/.codex-work".into(), vec![]),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_event_home_refresh_names_sibling_sessions_and_keeps_the_events_own() {
+        let alt = CodexHome::Other("/u/.codex-alt".into());
+        let event = codex_test_pane("w1:p1", alt.clone(), Some("alt-live"));
+        let inventory = vec![
+            codex_test_pane("w1:p1", alt.clone(), Some("alt-stale")),
+            codex_test_pane("w1:p2", CodexHome::Canonical, Some("canonical")),
+            codex_test_pane("w1:p3", alt.clone(), Some("alt-2")),
+            codex_test_pane("w1:p5", CodexHome::Unknown, Some("unknown")),
+        ];
+        // The named pane replaces its inventory copy. A sibling on the same
+        // home stays. The canonical login and an unread home do not.
+        assert_eq!(
+            codex_home_sessions(&overlay_live_panes(inventory, std::slice::from_ref(&event))),
+            HomeSessions::from([(
+                "/u/.codex-alt".into(),
+                vec!["alt-live".to_string(), "alt-2".to_string()]
+            )])
+        );
+        // A failed inventory read still names the pane this event does know.
+        assert_eq!(
+            codex_home_sessions(&overlay_live_panes(
+                Vec::new(),
+                std::slice::from_ref(&event)
+            )),
+            HomeSessions::from([("/u/.codex-alt".into(), vec!["alt-live".to_string()])])
+        );
+        // A pane the list has not caught up with is still requested.
+        assert_eq!(
+            codex_home_sessions(&overlay_live_panes(
+                vec![codex_test_pane("w1:p3", alt.clone(), Some("alt-2"))],
+                &[event],
+            )),
+            HomeSessions::from([(
+                "/u/.codex-alt".into(),
+                vec!["alt-2".to_string(), "alt-live".to_string()]
+            )])
+        );
+    }
+
     fn test_pane(id: &str, harness: Harness) -> AgentPane {
         AgentPane {
             pane_id: id.to_string(),
@@ -2404,6 +2689,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         }
     }
 
@@ -2523,6 +2809,7 @@ mod tests {
                 CacheStore::now_unix(),
                 RowStyle::default(),
                 false,
+                &HomeSessions::new(),
             )
             .unwrap();
         });
@@ -2676,6 +2963,7 @@ mod tests {
                     CacheStore::now_unix(),
                     RowStyle::default(),
                     false,
+                    &HomeSessions::new(),
                 )
                 .unwrap()
                 .expect("quota publishes tokens");
@@ -2738,6 +3026,7 @@ mod tests {
             CacheStore::now_unix(),
             RowStyle::default(),
             false,
+            &HomeSessions::new(),
         )
         .unwrap()
         .expect("an unattributed omp pane publishes a reason");
@@ -2850,6 +3139,7 @@ mod tests {
             CacheStore::now_unix(),
             RowStyle::default(),
             false,
+            &HomeSessions::new(),
         )
         .unwrap()
         .expect("an indeterminate pane still publishes");

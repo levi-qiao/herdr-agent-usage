@@ -182,6 +182,20 @@ impl Harness {
     }
 }
 
+/// Which Codex login a pane's foreground process runs with.
+///
+/// `Unknown` is not the canonical login: a failed `process-info` or environ
+/// read proves nothing, so such a pane keeps what it already shows instead
+/// of taking the plugin's own account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexHome {
+    /// The plugin's own `CODEX_HOME` (and every pane off Linux).
+    Canonical,
+    /// Another home, such as the `~/.codex-alt` a wrapper exports.
+    Other(std::path::PathBuf),
+    Unknown,
+}
+
 /// Opaque local identity for a credential store. Not a token, path, or account id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CredentialScope(&'static str);
@@ -199,6 +213,9 @@ impl CredentialScope {
     /// pane can run on the Kilo Gateway or on another provider entirely, so
     /// the scope is what keeps the Kilo Pass reading off everything else.
     pub const KILO_STORE: Self = Self("kilo-store");
+    /// A Codex home other than the canonical one (a second login run with its
+    /// own `CODEX_HOME`). Each home is hashed into its own target.
+    pub const CODEX_HOME: Self = Self("codex-home");
 
     pub fn as_str(self) -> &'static str {
         self.0
@@ -263,14 +280,24 @@ impl BillingTarget {
         }
     }
 
+    /// A Codex pane whose process runs with another `CODEX_HOME`. That home is
+    /// another login, so it never shares the canonical Codex cache.
+    pub fn codex_home(home: &std::path::Path) -> Self {
+        Self {
+            billing: Provider::Codex,
+            credential_scope: CredentialScope::CODEX_HOME,
+            scope_hash: Some(Sha256::digest(home.as_os_str().as_encoded_bytes()).into()),
+        }
+    }
+
     /// The billing identity when it is one of the original four collectors.
     ///
     /// Those are refreshed through the provider list; anything else is fetched
     /// only for the pane that resolved to it.
     pub fn original_provider(self) -> Option<Provider> {
-        Provider::ALL
-            .contains(&self.billing)
-            .then_some(self.billing)
+        (self.credential_scope != CredentialScope::CODEX_HOME
+            && Provider::ALL.contains(&self.billing))
+        .then_some(self.billing)
     }
 
     /// Cache, lease, and refresh-marker filename stem.
@@ -279,7 +306,10 @@ impl BillingTarget {
     /// ids, and a scoped target carries its credential scope in the stem so it
     /// cannot collide with them.
     pub fn cache_identity(self) -> String {
-        if self.credential_scope == CredentialScope::OMP_STORE {
+        if matches!(
+            self.credential_scope,
+            CredentialScope::OMP_STORE | CredentialScope::CODEX_HOME
+        ) {
             let discriminator = self
                 .scope_hash
                 .map(|hash| {

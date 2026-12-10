@@ -1,6 +1,6 @@
 use crate::cache::CacheStore;
 use crate::identity::{self, PLUGIN_ID};
-use crate::model::{ContextUsage, Harness, Provider};
+use crate::model::{CodexHome, ContextUsage, Harness, Provider};
 use crate::presentation::{MetadataTokens, RowStyle, SidebarShape};
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -275,6 +275,10 @@ pub struct AgentPane {
     /// Herdr's lifecycle counter. It advances when `agent_status` changes, so
     /// a working status with a newer value is a new turn.
     pub state_change_seq: u64,
+    /// The login a Codex pane's foreground process runs with. Resolved once
+    /// per inventory read, from the same `process-info` that recovers a
+    /// sessionless pane's session; routing and row grouping only read it.
+    pub codex_home: CodexHome,
 }
 
 impl AgentPane {
@@ -557,6 +561,17 @@ fn attach_muse_sessions(panes: &mut [AgentPane]) {
     attach_muse_sessions_with(panes, crate::providers::muse::session_ids_for_panes);
 }
 
+/// Off Linux there is no `/proc` to read a process environment from, so
+/// every Codex pane keeps the canonical login. On Linux a Codex pane's login
+/// is unknown until its process has been read.
+fn initial_codex_home(harness: Harness) -> CodexHome {
+    if harness == Harness::Codex && cfg!(target_os = "linux") {
+        CodexHome::Unknown
+    } else {
+        CodexHome::Canonical
+    }
+}
+
 /// Codex hooks normally report a session id. A wrapper can disable those
 /// hooks while leaving Herdr's foreground cwd intact, so use the rollout's
 /// exact session_meta cwd only when one missing pane and one rollout agree.
@@ -564,12 +579,55 @@ fn attach_codex_sessions(panes: &mut [AgentPane]) {
     if !crate::cli::AgentSelection::from_args_or_env(&[]).contains(&Harness::Codex) {
         return;
     }
+    let started = attach_codex_processes(
+        panes,
+        codex_foreground_process,
+        crate::providers::codex::process_home,
+        codex_process_started_at,
+    );
+    let homes = panes
+        .iter()
+        .filter(|pane| pane.harness == Harness::Codex)
+        .map(|pane| (pane.pane_id.clone(), pane.codex_home.clone()))
+        .collect::<BTreeMap<_, _>>();
+    attach_codex_sessions_with(
+        panes,
+        |pane_id| started.get(pane_id).copied(),
+        |candidates| codex_session_ids_by_home(candidates, &homes),
+    );
+}
+
+/// One `process-info` per Codex pane that needs it: a sessionless pane for
+/// its session, and on Linux every pane whose login is still unknown. The
+/// same answer serves both, so nothing later asks Herdr again.
+fn attach_codex_processes(
+    panes: &mut [AgentPane],
+    mut foreground: impl FnMut(&str) -> Option<Value>,
+    home_of: impl Fn(u64) -> CodexHome,
+    started_at: impl Fn(&Value) -> Option<u64>,
+) -> BTreeMap<String, u64> {
     let mut started = BTreeMap::new();
     for pane in panes
         .iter_mut()
-        .filter(|pane| pane.harness == Harness::Codex && pane.session.is_none())
+        .filter(|pane| pane.harness == Harness::Codex)
     {
-        let Some(process) = codex_foreground_process(&pane.pane_id) else {
+        let home_unknown = pane.codex_home == CodexHome::Unknown;
+        if pane.session.is_some() && !home_unknown {
+            continue;
+        }
+        let process = foreground(&pane.pane_id);
+        if home_unknown {
+            if let Some(pid) = process
+                .as_ref()
+                .and_then(|process| process.get("pid")?.as_u64())
+            {
+                pane.codex_home = home_of(pid);
+            }
+        }
+        if pane.session.is_some() {
+            continue;
+        }
+        let Some(process) = process else {
             continue;
         };
         if let Some(session_id) = codex_resume_session_id(&process) {
@@ -577,18 +635,61 @@ fn attach_codex_sessions(panes: &mut [AgentPane]) {
                 kind: Some("id".to_string()),
                 value: session_id,
             });
-        } else if let Some(time) = codex_process_started_at(&process) {
+        } else if let Some(time) = started_at(&process) {
             started.insert(pane.pane_id.clone(), time);
         }
     }
-    attach_codex_sessions_with(
-        panes,
-        |pane_id| started.get(pane_id).copied(),
-        crate::providers::codex::session_ids_for_panes,
-    );
+    started
 }
 
+/// A pane's rollout is under its own Codex home, never another login's. A
+/// pane whose home is unknown is not matched to any rollout.
+fn codex_session_ids_by_home(
+    panes: &[(String, String, u64)],
+    homes: &BTreeMap<String, CodexHome>,
+) -> BTreeMap<String, String> {
+    let mut by_home = BTreeMap::<_, Vec<_>>::new();
+    for pane in panes {
+        let home = match homes.get(&pane.0) {
+            Some(CodexHome::Canonical) => None,
+            Some(CodexHome::Other(home)) => Some(home.clone()),
+            Some(CodexHome::Unknown) | None => continue,
+        };
+        by_home.entry(home).or_default().push(pane.clone());
+    }
+    by_home
+        .into_iter()
+        .flat_map(|(home, panes)| match home {
+            Some(home) => crate::providers::codex::session_ids_for_panes_at(&home, &panes),
+            None => crate::providers::codex::session_ids_for_panes(&panes),
+        })
+        .collect()
+}
+
+/// The event path reads the inventory twice (its pane, then the siblings),
+/// so one answer is kept for two seconds. The lock is never held across the
+/// Herdr call.
 fn codex_foreground_process(pane_id: &str) -> Option<Value> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    type Seen = BTreeMap<String, (Instant, Option<Value>)>;
+    static SEEN: Mutex<Seen> = Mutex::new(BTreeMap::new());
+    const FRESH: Duration = Duration::from_secs(2);
+
+    let lock = || SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((seen, process)) = lock().get(pane_id) {
+        if seen.elapsed() < FRESH {
+            return process.clone();
+        }
+    }
+    let process = query_codex_foreground_process(pane_id);
+    let mut seen = lock();
+    seen.retain(|_, (at, _)| at.elapsed() < FRESH);
+    seen.insert(pane_id.to_string(), (Instant::now(), process.clone()));
+    process
+}
+
+fn query_codex_foreground_process(pane_id: &str) -> Option<Value> {
     let executable = std::env::var_os("HERDR_BIN_PATH").unwrap_or_else(|| "herdr".into());
     let output = Command::new(executable)
         .args(["pane", "process-info", "--pane", pane_id])
@@ -1005,6 +1106,7 @@ fn collect_agent_panes(value: &Value, panes: &mut Vec<AgentPane>) {
                         status,
                         focused,
                         state_change_seq,
+                        codex_home: initial_codex_home(harness),
                     });
                 }
             }
@@ -1118,6 +1220,24 @@ pub fn publish_status_icons(
     publish_pane_tokens_inner(panes, tokens, sequence, row, true)
 }
 
+/// Icon panes come from an inventory read that inspects no process, so their
+/// Codex login is still unknown. The full inventory has read it; without that
+/// copy, an unknown home would move the pane out of its group on every focus.
+fn with_inventory_codex_homes(panes: &[AgentPane], inventory: &[AgentPane]) -> Vec<AgentPane> {
+    panes
+        .iter()
+        .map(|pane| {
+            let mut pane = pane.clone();
+            if pane.codex_home == CodexHome::Unknown {
+                if let Some(listed) = inventory.iter().find(|row| row.pane_id == pane.pane_id) {
+                    pane.codex_home = listed.codex_home.clone();
+                }
+            }
+            pane
+        })
+        .collect()
+}
+
 /// Focus and watcher reconciliation change only the three icon colour tokens.
 /// They must not turn an icon acknowledgement into a quota or group refresh.
 pub fn publish_icon_tokens(panes: &[AgentPane], sequence: u64) -> Result<()> {
@@ -1129,6 +1249,7 @@ pub fn publish_icon_tokens(panes: &[AgentPane], sequence: u64) -> Result<()> {
         Ok(all) if !all.is_empty() => all,
         _ => panes.to_vec(),
     };
+    let panes = &with_inventory_codex_homes(panes, &inventory);
     let order = panel_order();
     let nesting = vendor_nesting(&inventory, panes, &[], order);
     let group_heads = group_head_pane_ids(
@@ -1944,9 +2065,16 @@ impl PayerEvidence {
 fn quota_scope(pane: &AgentPane, evidence: &PayerEvidence) -> Option<String> {
     match pane.harness {
         // Each collector reads the one login on this machine.
-        Harness::Grok | Harness::Codex | Harness::Devin | Harness::Cursor | Harness::Muse => {
-            Some(String::new())
-        }
+        Harness::Grok | Harness::Devin | Harness::Cursor | Harness::Muse => Some(String::new()),
+        // One login per Codex home.
+        // An unknown home proves no login, so it shares with nobody.
+        Harness::Codex => match &pane.codex_home {
+            CodexHome::Canonical => Some(String::new()),
+            CodexHome::Other(home) => {
+                Some(crate::model::BillingTarget::codex_home(home).cache_identity())
+            }
+            CodexHome::Unknown => None,
+        },
         // Its statusLine names no account; the hook's stamp does.
         Harness::Claude => evidence.claude_account(pane.session.as_ref()?.id()?),
         // Its statusLine names no account, and nothing stamps one.
@@ -3008,6 +3136,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let mut panes = vec![
             pane("w1:p1", Harness::Muse, None),
@@ -3092,6 +3221,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let mut desired = BTreeMap::new();
         apply_group_and_icon(
@@ -3120,6 +3250,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: true,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let mut extra = AgentPane {
             pane_id: "w5:pD".to_string(),
@@ -3134,6 +3265,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         extra.focused = true;
         extra.status = AgentStatus::Working;
@@ -3188,6 +3320,7 @@ mod tests {
                 status: AgentStatus::Idle,
                 focused: false,
                 state_change_seq: 0,
+                codex_home: crate::model::CodexHome::Canonical,
             },
             AgentPane {
                 pane_id: "w1:p2".to_string(),
@@ -3202,6 +3335,7 @@ mod tests {
                 status: AgentStatus::Idle,
                 focused: false,
                 state_change_seq: 0,
+                codex_home: crate::model::CodexHome::Canonical,
             },
         ];
         let nesting = vendor_nesting(&panes, &panes, &[], PanelOrder::Quota);
@@ -3248,6 +3382,96 @@ mod tests {
             vendor_nesting_with(&panes, &panes, &[], PanelOrder::Quota, &claude_accounts());
         assert_eq!(nesting.heads, BTreeSet::from(["w1:p1".to_string()]));
         assert_eq!(nesting.children, BTreeSet::from(["w1:p3".to_string()]));
+    }
+
+    fn codex_pane(id: &str, home: CodexHome) -> AgentPane {
+        let mut pane = grouped_pane(id, Harness::Codex, &[]);
+        pane.codex_home = home;
+        pane
+    }
+
+    #[test]
+    fn codex_panes_nest_per_home_and_an_unknown_home_nests_with_nobody() {
+        let alt = || CodexHome::Other(std::path::PathBuf::from("/u/.codex-alt"));
+        let panes = vec![
+            codex_pane("w1:p1", CodexHome::Canonical),
+            codex_pane("w1:p2", alt()),
+            codex_pane("w1:p3", CodexHome::Canonical),
+            codex_pane("w1:p4", alt()),
+            codex_pane("w1:p5", CodexHome::Unknown),
+        ];
+        let nesting = vendor_nesting(&panes, &panes, &[], PanelOrder::Quota);
+        assert_eq!(
+            nesting.heads,
+            BTreeSet::from(["w1:p1".to_string(), "w1:p2".to_string()])
+        );
+        assert_eq!(
+            nesting.children,
+            BTreeSet::from(["w1:p3".to_string(), "w1:p4".to_string()])
+        );
+    }
+
+    #[test]
+    fn one_process_info_answers_both_the_session_and_the_home() {
+        let mut sessionless = codex_pane("w1:p1", CodexHome::Unknown);
+        sessionless.session = None;
+        let mut hooked = codex_pane("w1:p2", CodexHome::Unknown);
+        hooked.session = Some(AgentSession {
+            kind: Some("id".to_string()),
+            value: "hooked".to_string(),
+        });
+        let mut known = codex_pane("w1:p3", CodexHome::Canonical);
+        known.session = hooked.session.clone();
+        let lost = codex_pane("w1:p4", CodexHome::Unknown);
+        let mut panes = vec![sessionless, hooked, known, lost];
+        let mut asked = Vec::new();
+        let started = attach_codex_processes(
+            &mut panes,
+            |pane_id| {
+                asked.push(pane_id.to_string());
+                match pane_id {
+                    "w1:p1" => Some(json!({"pid": 11, "argv": ["codex"]})),
+                    "w1:p2" => Some(json!({"pid": 22, "argv": ["codex"]})),
+                    // process-info failed: nothing is learned.
+                    _ => None,
+                }
+            },
+            |pid| match pid {
+                11 => CodexHome::Other("/u/.codex-alt".into()),
+                _ => CodexHome::Canonical,
+            },
+            |process| process.get("pid")?.as_u64().map(|pid| pid * 100),
+        );
+        // A pane with a session and a known home is never asked about.
+        assert_eq!(asked, ["w1:p1", "w1:p2", "w1:p4"]);
+        assert_eq!(
+            panes[0].codex_home,
+            CodexHome::Other("/u/.codex-alt".into())
+        );
+        assert_eq!(panes[1].codex_home, CodexHome::Canonical);
+        assert_eq!(panes[3].codex_home, CodexHome::Unknown);
+        assert_eq!(started, BTreeMap::from([("w1:p1".to_string(), 1100)]));
+    }
+
+    #[test]
+    fn rollouts_are_matched_only_under_a_known_home() {
+        let homes = BTreeMap::from([("w1:p1".to_string(), CodexHome::Unknown)]);
+        let candidates = [("w1:p1".to_string(), "/nowhere".to_string(), 1)];
+        assert!(codex_session_ids_by_home(&candidates, &homes).is_empty());
+        assert!(codex_session_ids_by_home(&candidates, &BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn icon_panes_take_the_inventorys_codex_home() {
+        let alt = CodexHome::Other("/u/.codex-alt".into());
+        let inventory = vec![codex_pane("w1:p1", alt.clone())];
+        let icons = vec![
+            codex_pane("w1:p1", CodexHome::Unknown),
+            codex_pane("w1:p9", CodexHome::Unknown),
+        ];
+        let patched = with_inventory_codex_homes(&icons, &inventory);
+        assert_eq!(patched[0].codex_home, alt);
+        assert_eq!(patched[1].codex_home, CodexHome::Unknown);
     }
 
     #[test]
@@ -3432,6 +3656,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         }
     }
 
@@ -3487,6 +3712,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let panes = vec![pane("w1:p1"), pane("w1:p2")];
         let nesting = vendor_nesting(&panes, &panes, &[], PanelOrder::Quota);
@@ -3509,6 +3735,7 @@ mod tests {
             status: AgentStatus::Done,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let extra = AgentPane {
             pane_id: "w5:pD".to_string(),
@@ -3523,6 +3750,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let inventory = vec![head.clone(), extra];
         let nesting = vendor_nesting(&inventory, &inventory, &[], PanelOrder::Quota);
@@ -3547,6 +3775,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let mut desired = BTreeMap::from([
             ("quota_provider".to_string(), "Codex".to_string()),
@@ -3650,6 +3879,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: true,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let mut desired = BTreeMap::from([(
             MEMBER_LABEL_TOKEN.to_string(),
@@ -3757,6 +3987,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let heads = BTreeMap::from([("w5".to_string(), "w5:p1".to_string())]);
         let mut desired = tokens.clone();
@@ -3880,6 +4111,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let heads = BTreeMap::from([("w5".to_string(), "w5:p1".to_string())]);
         let mut desired = BTreeMap::new();
@@ -3919,6 +4151,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let sibling = AgentPane {
             pane_id: "w1:p2".to_string(),
@@ -3936,6 +4169,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let inventory = vec![head.clone(), sibling.clone()];
         let nesting = vendor_nesting(
@@ -4291,6 +4525,8 @@ mod tests {
                     status: AgentStatus::Idle,
                     focused: false,
                     state_change_seq: 0,
+                    // Unread until attach asks the process.
+                    codex_home: initial_codex_home(Harness::Codex),
                 },
                 AgentPane {
                     pane_id: "w1:p2".to_string(),
@@ -4305,6 +4541,7 @@ mod tests {
                     status: AgentStatus::Idle,
                     focused: false,
                     state_change_seq: 0,
+                    codex_home: crate::model::CodexHome::Canonical,
                 },
                 AgentPane {
                     pane_id: "w1:p4".to_string(),
@@ -4319,6 +4556,7 @@ mod tests {
                     status: AgentStatus::Idle,
                     focused: false,
                     state_change_seq: 0,
+                    codex_home: crate::model::CodexHome::Canonical,
                 },
             ]
         );
@@ -4619,6 +4857,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let desired = BTreeMap::from([(String::from("quota_state"), String::from("?"))]);
         assert!(!metadata_matches(&pane.tokens, &desired));
@@ -4671,6 +4910,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let names = metadata_report_names(&pane, &desired);
         assert!(names.len() <= MAX_METADATA_TOKENS);
@@ -4723,6 +4963,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let names = metadata_report_names(&pane, &desired);
         assert!(names.len() <= MAX_METADATA_TOKENS);
@@ -4994,6 +5235,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let names = metadata_report_names(&pane, &desired);
         assert!(names.len() <= MAX_METADATA_TOKENS, "{names:?}");
@@ -5069,6 +5311,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         let names = metadata_report_names(&pane, &desired);
         assert!(names.len() <= MAX_METADATA_TOKENS);
@@ -5255,6 +5498,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         assert!(!metadata_matches(&pane.tokens, &desired));
         let names = metadata_report_names(&pane, &desired);
@@ -5304,6 +5548,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         };
         assert!(!metadata_matches(&pane.tokens, &desired));
         let names = metadata_report_names(&pane, &desired);

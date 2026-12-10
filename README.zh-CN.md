@@ -20,7 +20,7 @@ Provider／模型保持墨白色；进度条上的严重程度色仍表示剩余
 Herdr endpoint 侧栏宽度定长（已计入缩进和滚动条）。空字段自动折叠，百分比可选择
 显示剩余或已用额度。Cache 与 TTL 默认关闭（需要时可在设置里打开）。共用同一份额度的
 标签页在同一个 Space 里都还在 Agent 列表里，只把重复的 5h/7d/30d 收到一行上：
-Grok、Codex、Devin、Cursor、Muse 按厂商；Claude 按会话所在
+Grok、Devin、Cursor、Muse 按厂商；Codex 按进程的 `CODEX_HOME`（Linux；其他平台按厂商）；Claude 按会话所在
 `CLAUDE_CONFIG_DIR` 配置的账号；omp、Pi、Kilo、OpenCode 按会话实际计费的账号（omp 按
 credential pin，没有 pin 时按为该会话服务的 profile 与已存凭据）。无法确认计费方
 的标签页保留自己的额度行，Agy 标签页也一样。在 Herdr 自带的 agent 排序下，只有相邻的
@@ -187,7 +187,7 @@ Claude 状态栏节奏是独立开关，默认开启以保持升级前行为；�
 
 | Agent | 额度来源 | 归属依据 |
 | --- | --- | --- |
-| Codex | Codex app-server；5h 和／或 7d | 插件 `CODEX_HOME` 中的当前登录 |
+| Codex | Codex app-server；5h 和／或 7d | 窗格 `CODEX_HOME` 中的当前登录（Linux），否则为插件的 |
 | Grok | CLI billing 接口；7d 或 30d | 当前 CLI 凭据 |
 | Devin | CLI usage 接口；1d 和 7d | 当前 CLI 凭据 |
 | Muse Code | CLI 订阅接口；5h 和 7d | 当前 CLI 账号登录；会话通过 Muse 的 session lock 识别（Linux） |
@@ -215,7 +215,8 @@ Claude Code 状态栏始终保留用户自己的 statusLine 输出。**StatusLin
 所有受支持的工作中 agent 共用一个后台 watcher，请求间隔至少 60 秒，并在回合结束后
 完成收尾刷新。OMP 另有自身的五分钟 usage 缓存。共享已确认额度来源的闲置窗格会收到同一读数。
 
-原生 Codex、Grok、Devin、Muse、Cursor collector 跟随插件的当前登录，不为每个窗格分别识别账号。
+原生 Grok、Devin、Muse、Cursor collector 跟随插件的当前登录，不为每个窗格分别识别账号。
+Codex 同理，除非窗格前台的 Codex 使用另一个 `CODEX_HOME`；该窗格读取它自己 home 中的登录。
 Claude/Agy 没有可靠的服务账号 ID，因此不跨会话共享观测值。
 账号或模型额度池无法确认时不猜测数字。请求失败保留同一账号最后一次已确认的读数，
 不会把失败解释为零用量。
