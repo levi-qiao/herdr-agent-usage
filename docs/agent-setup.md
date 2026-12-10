@@ -77,9 +77,10 @@ tokens, not every alias you saw.
 | `cursor` | `cursor`, `cursor-agent` | `~/.cursor` |
 | `kilo` | `kilo` | `~/.local/share/kilo` |
 | `mimo` | `mimo` | `~/.local/share/mimocode` |
+| `deepseek` | `dst`, `dsh-tui` | `~/.dsh`, `~/.dsh-tui` |
 
 Supported set (append-only; do not reorder):
-`claude,codex,grok,agy,opencode,pi,omp,devin,muse,cursor,kilo,mimo`.
+`claude,codex,grok,agy,opencode,pi,omp,devin,muse,cursor,kilo,mimo,deepseek`.
 
 If nothing matches, install **all** and say so. Prefer the detected subset:
 `configure` writes Claude/Agy `statusLine` entries and Cursor hooks only for
@@ -141,7 +142,7 @@ herdr integration status
 For each **detected** agent whose line is `not installed` or `outdated`, run
 `herdr integration install <id>`:
 
-`claude`, `codex`, `grok`, `opencode`, `pi`, `omp`, `devin`, `cursor`, `kilo`. MiMo has no Herdr integration; it is reported as a custom `mimo` agent (for example by mimo-code-herdr).
+`claude`, `codex`, `grok`, `opencode`, `pi`, `omp`, `devin`, `cursor`, `kilo`. MiMo has no Herdr integration; it is reported as a custom `mimo` agent (for example by mimo-code-herdr). DeepSeek has no Herdr integration either; dsh-TUI reports itself as the custom agent `dsh-tui`, so there is nothing to install.
 
 Skip ids the user does not have. `configure` already tries omp when omp is
 selected; a machine without omp must skip it, not fail the rest.

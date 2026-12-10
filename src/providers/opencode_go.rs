@@ -21,7 +21,7 @@
 use crate::cache::CacheStore;
 use crate::model::{Provider, ProviderSnapshot, ResetAt, UsageWindow, WindowKind};
 use crate::opencode::ConsoleCredential;
-use crate::providers::ProviderError;
+use crate::providers::{http_error_status, ProviderError};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
@@ -253,16 +253,6 @@ fn parse_reset(value: &Value, now_unix: u64) -> Option<ResetAt> {
             _ => None,
         }
     })
-}
-
-/// Never let an auth or transport failure reach the cache as a quota value.
-/// The caller keeps the last good snapshot for this same target instead.
-fn http_error_status(error: &ureq::Error) -> String {
-    match error {
-        ureq::Error::Status(401 | 403, _) => "HTTP 401/403 (invalid credentials)".to_string(),
-        ureq::Error::Status(code, _) => format!("HTTP {code}"),
-        ureq::Error::Transport(error) => error.to_string(),
-    }
 }
 
 #[cfg(test)]

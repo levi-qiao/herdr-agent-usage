@@ -132,7 +132,8 @@ Rules:
    muse (muse or muse-code, ~/.config/muse),
    cursor (cursor or cursor-agent, ~/.cursor),
    kilo (kilo, ~/.local/share/kilo),
-   mimo (mimo, ~/.local/share/mimocode).
+   mimo (mimo, ~/.local/share/mimocode),
+   deepseek (dst or dsh-tui, ~/.dsh and ~/.dsh-tui).
    Print the list. If none, install all and say so.
 
 3. From the repo: git pull --ff-only if this is main and clean; then
@@ -144,9 +145,10 @@ Rules:
    - Wait for configure/refresh logs to succeed (invoke returns while running).
    - herdr integration status; for each detected agent that is "not installed"
      or "outdated", herdr integration install <id> (claude, codex, grok, opencode, pi, omp,
-     devin, cursor, kilo — not agy, muse, or mimo). MiMo has no Herdr
+     devin, cursor, kilo — not agy, muse, mimo, or deepseek). MiMo has no Herdr
      integration; it is reported as a custom `mimo` agent (for example by
-     mimo-code-herdr). Skip CLIs the user does not have.
+     mimo-code-herdr). dsh-TUI reports itself as the custom agent `dsh-tui`
+     with no extra setup. Skip CLIs the user does not have.
    - Font: configure copies Herdr Agent Icons Max and the separate one-glyph
      face Herdr Agent MiMo to ~/Library/Fonts (macOS) or ~/.local/share/fonts
      (Linux) and maps Ghostty/kitty only if those configs already exist. Linux:
@@ -203,7 +205,7 @@ herdr plugin pane open --plugin herdr-agent-usage --entrypoint settings --focus
 | Pane titles | On (default) puts the scrolling terminal title on the topic line; off keeps the extracted topic. The tab name shares that line |
 | Agent order | Group by Space, least quota left first (default); by Space in tab order with one account's tabs together; or Herdr's own policy |
 | Low quota alert | Off or a threshold from 1% to 100% |
-| Agents | Claude, Codex, Grok, Agy, OpenCode, Pi, OMP, Devin, Muse, Cursor, Kilo, MiMo |
+| Agents | Claude, Codex, Grok, Agy, OpenCode, Pi, OMP, Devin, Muse, Cursor, Kilo, MiMo, DeepSeek |
 
 Use arrows or Space to edit, `a` to apply, and `q` to close.
 Installer options are also available through `./install.sh --help`.
@@ -238,6 +240,7 @@ normal quota percentage instead of guessing.
 | OMP | `omp usage --json --provider <id>` | Reported account matching the session's credential pin; one of several stored API keys, which omp reports without an identity, shows the pool (`1/2 keys usable · next 3h10m`) |
 | Kilo Code | Kilo Pass account state (`kiloPass.getState`); 30d | The OAuth gateway login in Kilo's `auth.json`, and only for a session whose backend is the Kilo Gateway; context from that session's messages and Kilo's model catalog |
 | MiMo Code | No official quota API; `cx` only (5h, 7d, and 30d stay empty) | Read-only `mimocode.db` (default `~/.local/share/mimocode/mimocode.db`); credential tables are never selected |
+| DeepSeek (dsh-TUI / `dst`) | Prepaid balance from `GET api.deepseek.com/user/balance`, printed in the 30d slot (`bal ¥73.57`); no percentage, ranking, or alert, because a balance has no limit | The API key DSH sends on `deepseek-official` (`$DSH_HOME/.credentials.yaml` `refs`, else `$DSH_HOME/.env`), and only when no launch-environment, project `.env`, or endpoint override could replace it. Session from dsh-TUI's own `inject/servers.json` (Linux); model, title, `cx`, cache, and the session token total (`Σ`) from the session log |
 
 An OpenCode pane that has not started a session yet shows the account's Go
 meters when a console login exists; the first resolved session replaces them

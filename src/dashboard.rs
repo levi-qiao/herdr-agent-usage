@@ -94,6 +94,18 @@ pub fn render_provider(
     style: PercentStyle,
 ) -> String {
     match snapshot {
+        // A prepaid balance has no window to rate; its own state is the label.
+        Some(snapshot) if snapshot.windows.is_empty() && snapshot.balance.is_some() => {
+            let (text, severity) = crate::presentation::sidebar_balance(
+                snapshot.balance.as_ref().expect("checked above"),
+                crate::presentation::SidebarShape::default(),
+            );
+            format!(
+                "{} {}\r\n  {text}",
+                provider.display_name(),
+                severity.label()
+            )
+        }
         Some(snapshot) => format!(
             "{} {}\r\n  {}",
             provider.display_name(),
@@ -163,6 +175,25 @@ mod tests {
         assert!(rendered.contains("Claude N/A"), "{rendered}");
         assert!(!rendered.contains("80%"), "{rendered}");
         assert!(!rendered.contains("20%"), "{rendered}");
+    }
+
+    #[test]
+    fn a_balance_only_snapshot_renders_its_balance() {
+        let mut snapshot = ProviderSnapshot::new(Provider::DeepSeek, vec![], 1);
+        snapshot.balance = Some(crate::model::AccountBalance {
+            available: true,
+            wallets: vec![crate::model::BalanceWallet {
+                currency: "CNY".into(),
+                total: "73.57".into(),
+            }],
+        });
+        let rendered = render_provider(
+            Provider::DeepSeek,
+            Some(&snapshot),
+            0,
+            PercentStyle::default(),
+        );
+        assert_eq!(rendered, "DeepSeek OK\r\n  bal ¥73.57");
     }
 
     /// The sidebar has no monthly token, so the dashboard is where a Go plan's

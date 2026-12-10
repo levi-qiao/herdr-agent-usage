@@ -89,7 +89,7 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["check", "apply"])]
         uninstall: bool,
         /// Agents to configure: all, claude, codex, grok, agy, opencode, pi,
-        /// omp, devin, muse, cursor, kilo, mimo. Repeat or comma-separate to pick several. Defaults to
+        /// omp, devin, muse, cursor, kilo, mimo, deepseek. Repeat or comma-separate to pick several. Defaults to
         /// every supported agent (or $HERDR_AGENT_QUOTA_AGENTS when set), so
         /// `--uninstall` alone still removes everything this plugin installed.
         #[arg(long, value_delimiter = ',')]
@@ -208,6 +208,7 @@ pub enum AgentSelection {
     Cursor,
     Kilo,
     Mimo,
+    Deepseek,
 }
 
 /// How quota tokens are arranged in Herdr's agent sidebar.
@@ -969,7 +970,7 @@ impl AgentSelection {
     /// New agents are appended, never inserted, so a saved complete list from
     /// an earlier build is a proper prefix of this array and can still mean
     /// "everything on" after a provider is added.
-    pub const SUPPORTED: [Harness; 12] = [
+    pub const SUPPORTED: [Harness; 13] = [
         Harness::Claude,
         Harness::Codex,
         Harness::Grok,
@@ -982,6 +983,7 @@ impl AgentSelection {
         Harness::Cursor,
         Harness::Kilo,
         Harness::Mimo,
+        Harness::DeepSeek,
     ];
 
     /// Length of the first complete list the settings pane persisted.
@@ -1010,6 +1012,7 @@ impl AgentSelection {
             Self::Cursor => Some(Harness::Cursor),
             Self::Kilo => Some(Harness::Kilo),
             Self::Mimo => Some(Harness::Mimo),
+            Self::Deepseek => Some(Harness::DeepSeek),
         }
     }
 
@@ -1027,6 +1030,7 @@ impl AgentSelection {
             Harness::Cursor => "cursor",
             Harness::Kilo => "kilo",
             Harness::Mimo => "mimo",
+            Harness::DeepSeek => "deepseek",
         }
     }
 
@@ -1105,6 +1109,7 @@ impl AgentSelection {
             "cursor" => Some(Self::Cursor),
             "kilo" => Some(Self::Kilo),
             "mimo" => Some(Self::Mimo),
+            "deepseek" | "dsh" | "dsh-tui" | "dst" => Some(Self::Deepseek),
             _ => None,
         }
     }

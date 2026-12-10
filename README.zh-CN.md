@@ -110,7 +110,8 @@ docs/agent-setup.zh-CN.md（中文）或 docs/agent-setup.md（英文）执行�
    muse（muse 或 muse-code，~/.config/muse）、
    cursor（cursor 或 cursor-agent，~/.cursor）、
    kilo（kilo，~/.local/share/kilo）、
-   mimo（mimo，~/.local/share/mimocode）。
+   mimo（mimo，~/.local/share/mimocode）、
+   deepseek（dst 或 dsh-tui，~/.dsh 和 ~/.dsh-tui）。
    先打印探测结果。一个都没有就装 all，并说明。
 
 3. 在仓库里：若是干净的 main 先 git pull --ff-only，然后
@@ -122,8 +123,9 @@ docs/agent-setup.zh-CN.md（中文）或 docs/agent-setup.md（英文）执行�
    - 等到 configure/refresh 日志 succeeded（invoke 会在 running 时就返回）。
    - herdr integration status；已探测到且为 not installed 或 outdated 的，执行
      herdr integration install <id>（claude、codex、grok、opencode、pi、omp、
-     devin、cursor、kilo；agy、muse 和 mimo 不需要）。MiMo 没有 Herdr 原生集成；
-     由自定义 `mimo` 代理上报（例如 mimo-code-herdr）。用户没有的 CLI 不要装。
+     devin、cursor、kilo；agy、muse、mimo 和 deepseek 不需要）。MiMo 没有 Herdr 原生集成；
+     由自定义 `mimo` 代理上报（例如 mimo-code-herdr）。dsh-TUI 自己以自定义代理
+     `dsh-tui` 上报，无需额外设置。用户没有的 CLI 不要装。
    - 字体：configure 会把 Herdr Agent Icons Max 和独立的单字形字体
      Herdr Agent MiMo 拷到 ~/Library/Fonts（macOS）或 ~/.local/share/fonts
      （Linux），且仅当 Ghostty/kitty 配置已存在时写入映射。Linux 对该字体目录
@@ -178,7 +180,7 @@ herdr plugin pane open --plugin herdr-agent-usage --entrypoint settings --focus
 | Pane titles | 开启（默认）时 topic 行显示会滚动的终端标题；关闭则保留提取出的 topic。标签名和它同一行 |
 | Agent order | 按 Space 分组，组内剩余额度最少优先（默认）；按 Space 保持标签页顺序、同一账号的标签页放在一起；或使用 Herdr 自己的排序 |
 | Low quota alert | 关闭，或设置 1%–100% 的提醒阈值 |
-| Agents | Claude、Codex、Grok、Agy、OpenCode、Pi、OMP、Devin、Muse、Cursor、Kilo、MiMo |
+| Agents | Claude、Codex、Grok、Agy、OpenCode、Pi、OMP、Devin、Muse、Cursor、Kilo、MiMo、DeepSeek |
 
 方向键或空格修改，`a` 应用，`q` 关闭。脚本配置选项见 `./install.sh --help`。
 Claude 状态栏节奏是独立开关，默认开启以保持升级前行为；可用 `./install.sh --statusline-pace off` 关闭，关闭时仍会正常采集额度观测并供侧栏使用。
@@ -199,6 +201,7 @@ Claude 状态栏节奏是独立开关，默认开启以保持升级前行为；�
 | OMP | `omp usage --json --provider <id>` | usage 账号与会话 credential pin 一致；多个已存 API key（omp 的报告不带身份信息）时显示整个池（`1/2 keys usable · next 3h10m`） |
 | Kilo Code | Kilo Pass 账号状态（`kiloPass.getState`）；30d | Kilo `auth.json` 里的 OAuth 网关登录，且只对后端为 Kilo Gateway 的会话生效；上下文取自该会话的消息与 Kilo 的模型目录 |
 | MiMo Code | 无官方额度 API；只显示 `cx`（5h、7d、30d 留空） | 只读 `mimocode.db`（默认 `~/.local/share/mimocode/mimocode.db`）；不读取凭据表 |
+| DeepSeek（dsh-TUI / `dst`） | `GET api.deepseek.com/user/balance` 的预付余额，显示在 30d 位置（`bal ¥73.57`）；余额没有上限，所以不算百分比、不参与排序、不触发提醒 | DSH 在 `deepseek-official` 上发送的 API key（`$DSH_HOME/.credentials.yaml` 的 `refs`，否则 `$DSH_HOME/.env`），且仅当启动环境、项目 `.env` 或 endpoint 覆盖都不可能替换它时。会话来自 dsh-TUI 自己的 `inject/servers.json`（Linux）；模型、标题、`cx`、缓存和会话 token 总量（`Σ`）来自会话日志 |
 
 Claude Code 状态栏始终保留用户自己的 statusLine 输出。**StatusLine pace** 默认开启以保持现有行为；
 关闭后不再追加节奏。开启时会在末尾追加当前生效额度窗口的消耗节奏，例如 `⏱ 5h ↓12%`：

@@ -264,31 +264,17 @@ fn muse_process_panes(proc_root: &Path, pane_ids: &[String]) -> BTreeMap<u32, Mu
     let Some(boot_unix) = boot_time_unix(proc_root) else {
         return processes;
     };
-    for entry in fs::read_dir(proc_root).into_iter().flatten().flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
+    for process in crate::process::processes_named(proc_root, "muse-bin") {
+        let Some(pane_id) = crate::process::pane_id_from_environ(&process.environ)
+            .filter(|pane| pane_ids.iter().any(|wanted| wanted == pane))
         else {
             continue;
         };
-        let is_muse = fs::read_to_string(entry.path().join("comm"))
-            .is_ok_and(|comm| comm.trim().starts_with("muse-bin"));
-        if !is_muse {
-            continue;
-        }
-        let Ok(environ) = fs::read(entry.path().join("environ")) else {
-            continue;
-        };
-        let Some(pane_id) = pane_id_from_environ(&environ).filter(|pane| pane_ids.contains(pane))
-        else {
-            continue;
-        };
-        if let Some(started_at) = process_start_unix(&entry.path(), boot_unix) {
+        if let Some(started_at) = process_start_unix(&process.dir, boot_unix) {
             processes.insert(
-                pid,
+                process.pid,
                 MuseProcess {
-                    pane_id,
+                    pane_id: pane_id.to_string(),
                     started_at,
                 },
             );
@@ -332,16 +318,6 @@ fn clock_ticks_per_second() -> u64 {
         }
     }
     100
-}
-
-fn pane_id_from_environ(environ: &[u8]) -> Option<String> {
-    environ
-        .split(|byte| *byte == 0)
-        .find_map(|entry| entry.strip_prefix(b"HERDR_PANE_ID="))
-        .and_then(|value| std::str::from_utf8(value).ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
 }
 
 fn read_lock_pid(path: &Path) -> Option<u32> {
@@ -1844,18 +1820,13 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_and_an_environment_are_read_strictly() {
+    fn a_lock_is_read_strictly() {
         let dir = tempdir().unwrap();
         let lock = dir.path().join(".session.lock");
         fs::write(&lock, "pid=4242\n").unwrap();
         assert_eq!(read_lock_pid(&lock), Some(4242));
         fs::write(&lock, "4242").unwrap();
         assert_eq!(read_lock_pid(&lock), None);
-        assert_eq!(
-            pane_id_from_environ(b"PATH=/bin\0HERDR_PANE_ID=w1:p2\0HOME=/h\0"),
-            Some("w1:p2".to_string())
-        );
-        assert_eq!(pane_id_from_environ(b"XHERDR_PANE_ID=w1:p2\0"), None);
     }
 
     fn fake_boot(proc_root: &Path, boot_unix: u64) {

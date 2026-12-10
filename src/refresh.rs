@@ -627,6 +627,20 @@ fn handle_event(event: &Value) -> Result<()> {
     };
 
     let status = find_status(event);
+    // dsh-TUI reports `idle` to Herdr a few milliseconds before DSH appends
+    // the turn's final request to the session log. Read too early and the
+    // completion's tokens are missed until some later pass. Wait, bounded and
+    // on file metadata only, for that turn to close.
+    if harness == Harness::DeepSeek && status.is_some_and(is_settled_status) {
+        if let Some(paths) = crate::dsh::DshPaths::from_env() {
+            crate::dsh::wait_for_turn_end(
+                &paths,
+                pane.session.as_ref().and_then(|session| session.id()),
+                pane_id,
+                DSH_LOG_SETTLE,
+            );
+        }
+    }
     // The event names the transition that just fired. `agent list` can lag a
     // beat behind (still `working` after completion), and trusting the list
     // would republish the yellow icon and miss `done` entirely when no second
@@ -640,11 +654,17 @@ fn handle_event(event: &Value) -> Result<()> {
     // current returns the finisher and would skip teal for every completion.
     // `handle_named_pane` folds the working set into status before publish.
     // Pi's and omp's exact session files carry the routing evidence, and
-    // Muse/Cursor/MiMo transcripts record the prompt itself. Reading their
-    // panes would add a visible repaint without improving attribution or the topic.
+    // Muse/Cursor/MiMo/DeepSeek transcripts record the prompt itself. Reading
+    // their panes would add a visible repaint without improving attribution or
+    // the topic.
     let topic_pane = (!matches!(
         harness,
-        Harness::Pi | Harness::Omp | Harness::Muse | Harness::Cursor | Harness::Mimo
+        Harness::Pi
+            | Harness::Omp
+            | Harness::Muse
+            | Harness::Cursor
+            | Harness::Mimo
+            | Harness::DeepSeek
     ))
     .then_some(pane_id);
     let result = handle_named_pane(
@@ -1103,7 +1123,12 @@ fn apply_session_summary(pane: &mut AgentPane, summary: &str) {
     pane.session_summary = summary.to_string();
     if matches!(
         pane.harness,
-        Harness::Muse | Harness::Cursor | Harness::Grok | Harness::Mimo | Harness::Agy
+        Harness::Muse
+            | Harness::Cursor
+            | Harness::Grok
+            | Harness::Mimo
+            | Harness::Agy
+            | Harness::DeepSeek
     ) {
         pane.topic = summary.to_string();
     }
@@ -1514,6 +1539,7 @@ fn refresh_scoped_target(cache: &CacheStore, target: &BillingTarget, force: bool
     match target.billing {
         Provider::OpenCodeGo => refresh_opencode_go(cache, target, now),
         Provider::Kilo => refresh_kilo(cache, target, now),
+        Provider::DeepSeek => refresh_deepseek(cache, target, now),
         // `Provider::SCOPED` is the only list that reaches this function.
         other => debug_assert!(false, "unscoped provider {other:?} has its own path"),
     }
@@ -1602,6 +1628,29 @@ pub(crate) fn apply_kilo_outcome(
 ) {
     if let Ok(outcome) = outcome {
         let _ = cache.save(&outcome.snapshot());
+    }
+}
+
+/// The DeepSeek balance, from the API key DSH sends on `deepseek-official`.
+///
+/// One request per debounce window for the one key the store holds. A failed
+/// request writes nothing, so the last good balance for that same key stays.
+fn refresh_deepseek(cache: &CacheStore, target: &BillingTarget, now: u64) {
+    let Some(paths) = crate::dsh::DshPaths::from_env() else {
+        return;
+    };
+    let Some(key) = crate::dsh::api_key(&paths) else {
+        return;
+    };
+    let account_id = crate::providers::credential_id(&key);
+    if cache
+        .mark_refresh_account(target.billing, now, Some(&account_id))
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(snapshot) = crate::providers::deepseek::fetch(&key) {
+        let _ = cache.save(&snapshot);
     }
 }
 
@@ -1710,9 +1759,11 @@ fn refresh_provider(
         Provider::Claude | Provider::Agy => load_statusline_snapshot(cache, provider),
         // OpenCode Go and Kilo are fetched for a resolved pane, never through
         // the provider list; see `refresh_scoped_target`.
-        Provider::OpenCodeGo | Provider::Kilo | Provider::Omp => Err(anyhow::anyhow!(
-            "scoped providers are refreshed per resolved pane, not through --provider"
-        )),
+        Provider::OpenCodeGo | Provider::Kilo | Provider::DeepSeek | Provider::Omp => {
+            Err(anyhow::anyhow!(
+                "scoped providers are refreshed per resolved pane, not through --provider"
+            ))
+        }
     };
     match fetched {
         Ok(fetched) => {
@@ -1874,6 +1925,15 @@ fn current_account_gate(provider: Provider) -> (Option<String>, Option<u64>) {
             crate::kilo::KiloPaths::from_env()
                 .and_then(|paths| crate::kilo::gateway_credential(&paths))
                 .map(|credential| credential.account_id),
+            None,
+        ),
+        // The API key DSH would send is the account a balance belongs to. A
+        // key rotated in place changes the stamp, so another key's cached
+        // balance is never shown.
+        Provider::DeepSeek => (
+            crate::dsh::DshPaths::from_env()
+                .and_then(|paths| crate::dsh::api_key(&paths))
+                .map(|key| crate::providers::credential_id(&key)),
             None,
         ),
         Provider::Claude | Provider::Agy | Provider::Omp => (None, None),
@@ -2340,6 +2400,13 @@ fn find_status(value: &Value) -> Option<&str> {
 
 fn is_working_status(status: &str) -> bool {
     status.eq_ignore_ascii_case("working")
+}
+
+/// How long a DeepSeek completion waits for DSH to finish writing the turn.
+const DSH_LOG_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn is_settled_status(status: &str) -> bool {
+    status.eq_ignore_ascii_case("idle") || status.eq_ignore_ascii_case("done")
 }
 
 fn current_exe_modified() -> Option<SystemTime> {

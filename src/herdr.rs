@@ -2081,6 +2081,9 @@ fn quota_scope(pane: &AgentPane, evidence: &PayerEvidence) -> Option<String> {
         Harness::Agy => None,
         // Session-local only: one row per pane, no account to share.
         Harness::Mimo => None,
+        // One API key in DSH's store pays for every `deepseek-official` pane;
+        // a pane on the account route or another backend has no shared payer.
+        Harness::DeepSeek => memoized_scope(pane, session_quota_scope),
         Harness::Omp | Harness::Pi | Harness::Kilo | Harness::OpenCode => {
             pane.session.as_ref()?;
             memoized_scope(pane, session_quota_scope)
@@ -4704,6 +4707,7 @@ mod tests {
                     session_id: None,
                     transcript_offset: 0,
                 }),
+                session_tokens: None,
             }));
             let desired = desired_tokens(
                 &MetadataTokens::from_snapshot(&snapshot, 0),
