@@ -36,8 +36,9 @@ profile and stored credential that served the session). A tab whose payer
 cannot be proven keeps its own row. Under Herdr's own agent order only
 adjacent tabs share a row; the `quota` and `tabs` orders draw every tab of one
 account together. On a
-wide sidebar, the vendor icon and name sit above that pane's quota, and extra
-tabs list model, topic, and context with no icon. With pane titles on (the
+wide sidebar, the vendor icon and `Provider/model` sit on one row above that
+pane's quota, and extra tabs keep their own icon (with their own working/done
+colour), name, topic, and context, without the account quota rows. With pane titles on (the
 default), that topic line is the tab name and then the pane's scrolling
 terminal title. Herdr fills the tab name only when the Space has more than one
 tab, or the tab was renamed, so a Space whose only tab is still the automatic
@@ -166,7 +167,7 @@ Rules:
      font_with_fallback. VS Code/Cursor: append both to
      terminal.integrated.fontFamily. Then reload
      the terminal (Ghostty cmd+shift+,, kitty ctrl+shift+f5). Muse's mark is ◈
-     on purpose. Nested extra tabs of the same vendor have no icon by design.
+     on purpose.
      Yellow "?" on 1.6.1+ is almost always an unmapped terminal; older builds
      used ZWNJ — upgrade.
    - macOS Cursor: if ~/.cursor/cli-config.json has authInfo and
@@ -288,7 +289,7 @@ turn failures into zero usage.
 
 | Symptom | Check |
 | --- | --- |
-| Brand icons are boxes or `?` | The icon font is missing or this terminal has no U+E1A0–U+E1B6 map to Herdr Agent Icons Max, or no separate U+E1B7 map to Herdr Agent MiMo — see [Ask an agent to finish setup](#ask-an-agent-to-finish-setup). Reload the terminal after `configure`. A yellow `?` on a build older than 1.6.1 was the working-state ZWNJ bug; upgrade. Muse uses the text mark `◈` on purpose. Nested extra tabs of vendors other than Codex have no icon by design. |
+| Brand icons are boxes or `?` | The icon font is missing or this terminal has no U+E1A0–U+E1B6 map to Herdr Agent Icons Max, or no separate U+E1B7 map to Herdr Agent MiMo — see [Ask an agent to finish setup](#ask-an-agent-to-finish-setup). Reload the terminal after `configure`. A yellow `?` on a build older than 1.6.1 was the working-state ZWNJ bug; upgrade. Muse uses the text mark `◈` on purpose. |
 | Session data is missing | Run `herdr integration status`; install any line that says `not installed` or `outdated`, then restart that agent. Herdr 0.9.5 stops shipping Codex turn hooks, so an outdated Codex integration is updated the same way: `herdr integration install codex` |
 | Claude/Agy quota is missing | Send a turn so the session's StatusLine produces an observation |
 | OpenCode Go quota looks frozen | The console login is the source; without it the per-key endpoint is used, and a key that stopped serving traffic keeps its last reading. Sign in with `/connect` so a console login exists, then refresh |

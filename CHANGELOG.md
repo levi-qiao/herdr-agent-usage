@@ -25,6 +25,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   address), and Agy panes with one stamp in a Space nest under one head like
   Claude panes instead of repeating the same pools on every tab.
 
+### Changed
+
+- **Every pane in a shared-account group keeps its own icon.** A nested
+  child used to lose its vendor mark and status colour, and the head turned
+  yellow on its behalf, so a working child showed no status on its own row
+  and an idle head looked busy. Each child now draws its mark and
+  `Provider/model` like a Codex child already did; only the account quota
+  rows stay on the head.
+- **A group head takes one row for its name.** The first pane of a
+  shared-account group (most often Codex with several tabs) printed `Codex`
+  on the icon row and the model on the next. It now reads `Codex/<model>` on
+  one row like every other pane.
+
 ### Fixed
 
 - A Codex pane with no Herdr session id binds to its rollout again on Codex

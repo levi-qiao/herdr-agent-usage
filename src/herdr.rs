@@ -1260,20 +1260,11 @@ pub fn publish_icon_tokens(panes: &[AgentPane], sequence: u64) -> Result<()> {
         &nesting.stack,
         &BTreeSet::new(),
     );
-    let wide = !identity_is_narrow(publish_content_width());
     let mut reported = 0;
     let mut failed = Vec::new();
     for pane in panes {
         let mut desired = pane.tokens.clone();
-        let role = vendor_row_for(wide, &nesting, &pane.pane_id);
-        apply_group_and_icon(
-            &mut desired,
-            pane,
-            &group_heads,
-            &BTreeMap::new(),
-            icon_role(role, pane.harness),
-            Some(vendor_icon_status(&nesting, pane, role)),
-        );
+        apply_group_and_icon(&mut desired, pane, &group_heads, &BTreeMap::new());
         if icon_tokens_match(&pane.tokens, &desired) {
             continue;
         }
@@ -1332,24 +1323,21 @@ fn publish_pane_tokens_inner(
             PaneQuotaUpdate::Preserve => pane.tokens.clone(),
         };
         let role = vendor_row_for(wide, &nesting, &pane.pane_id);
-        // A Codex helper is a separately steerable seat even when it shares
-        // account quota with the workspace head. Keep its own identity line.
-        let codex_child = role == VendorRow::Child && pane.harness == Harness::Codex;
+        // Every pane in a shared-account group is a separately steerable
+        // seat: it keeps its own icon (and status colour) beside its own
+        // `Provider/model`. Only the account quota rows live on the head.
         if let Some(identity) = &pane_tokens.identity {
-            apply_identity(
-                &mut desired,
-                identity,
-                row.shape.content_width,
-                if codex_child { VendorRow::Head } else { role },
-            );
-        } else if codex_child {
-            unindent_token(&mut desired, "quota_model");
-            desired.insert("quota_provider".to_string(), "Codex".to_string());
-            apply_nested_head_from_tokens(&mut desired);
-        } else if role == VendorRow::Child {
-            apply_nested_child_from_tokens(&mut desired);
-        } else if role == VendorRow::Head {
-            apply_nested_head_from_tokens(&mut desired);
+            apply_identity(&mut desired, identity, row.shape.content_width);
+        } else if role != VendorRow::Flat {
+            // No fresh identity: rebuild the one-row name from the tokens
+            // this pane last published.
+            if role == VendorRow::Child {
+                desired.insert(
+                    "quota_provider".to_string(),
+                    pane.harness.display_name().to_string(),
+                );
+            }
+            apply_identity_from_tokens(&mut desired);
         }
         if let Some(context) = &pane_tokens.context {
             apply_context(&mut desired, context, sequence / 1_000, row);
@@ -1375,14 +1363,7 @@ fn publish_pane_tokens_inner(
             }
         }
         strip_flat_gauge_model_if_unused(&mut desired, row, role);
-        apply_group_and_icon(
-            &mut desired,
-            pane,
-            &group_heads,
-            &workspace_labels,
-            icon_role(role, pane.harness),
-            Some(vendor_icon_status(&nesting, pane, role)),
-        );
+        apply_group_and_icon(&mut desired, pane, &group_heads, &workspace_labels);
         apply_pack_gap(
             &mut desired,
             role,
@@ -1400,8 +1381,7 @@ fn publish_pane_tokens_inner(
             .is_some_and(|head| head == &pane.pane_id);
         if !space_head {
             let stacked = row.shape.layout == crate::cli::SidebarLayout::Stacked;
-            let nested_child = role == VendorRow::Child && !codex_child;
-            if stacked || nested_child {
+            if stacked {
                 drop_bold_identity(&mut desired);
             } else {
                 pack_member_label(&mut desired);
@@ -1782,7 +1762,6 @@ struct VendorNesting {
     children: BTreeSet<String>,
     last_children: BTreeSet<String>,
     stack: BTreeMap<String, String>,
-    header_icon: BTreeMap<String, AgentStatus>,
 }
 
 fn vendor_row_for(wide: bool, nesting: &VendorNesting, pane_id: &str) -> VendorRow {
@@ -1794,31 +1773,6 @@ fn vendor_row_for(wide: bool, nesting: &VendorNesting, pane_id: &str) -> VendorR
         VendorRow::Head
     } else {
         VendorRow::Flat
-    }
-}
-
-/// Which role draws the icon.
-///
-/// A Codex child is its own seat: it keeps the flat mark beside `Codex/model`.
-/// The focus path rewrites icons only. Passing [`VendorRow::Child`] there
-/// deletes the mark, and the name is left indented under the other Codex.
-fn icon_role(role: VendorRow, harness: Harness) -> VendorRow {
-    if role == VendorRow::Child && harness == Harness::Codex {
-        VendorRow::Flat
-    } else {
-        role
-    }
-}
-
-fn vendor_icon_status(nesting: &VendorNesting, pane: &AgentPane, role: VendorRow) -> AgentStatus {
-    if role == VendorRow::Head {
-        nesting
-            .header_icon
-            .get(&pane.pane_id)
-            .copied()
-            .unwrap_or(AgentStatus::Idle)
-    } else {
-        pane.icon_status()
     }
 }
 
@@ -1900,7 +1854,6 @@ fn vendor_nesting_with(
     let mut children = BTreeSet::new();
     let mut last_children = BTreeSet::new();
     let mut stack = BTreeMap::new();
-    let mut header_icon = BTreeMap::new();
     let stride = crate::cli::AgentSelection::SUPPORTED.len() as u8;
     let mut previous: Option<(&String, u8)> = None;
     let mut subgroup = 0u8;
@@ -1923,14 +1876,6 @@ fn vendor_nesting_with(
         let head_id = quota_groups.head_of(key).to_string();
         if nested {
             heads.insert(head_id.clone());
-            header_icon.insert(
-                head_id.clone(),
-                if members.iter().any(|pane| pane.working()) {
-                    AgentStatus::Working
-                } else {
-                    AgentStatus::Idle
-                },
-            );
         }
         let head_position = position.get(head_id.as_str()).copied().unwrap_or(999);
         for pane in members {
@@ -1986,7 +1931,6 @@ fn vendor_nesting_with(
         children,
         last_children,
         stack,
-        header_icon,
     }
 }
 
@@ -2318,7 +2262,9 @@ fn strip_flat_gauge_model_if_unused(
     row: RowStyle,
     role: VendorRow,
 ) {
-    if row.shape.layout != crate::cli::SidebarLayout::Gauges || role != VendorRow::Flat {
+    // A head's name sits on the icon row like a flat pane's, so it drops the
+    // separate model row the same way.
+    if row.shape.layout != crate::cli::SidebarLayout::Gauges || role == VendorRow::Child {
         return;
     }
     let model_only_identity = row.fields.contains(crate::cli::SidebarField::Model)
@@ -2394,41 +2340,29 @@ fn apply_group_and_icon(
     pane: &AgentPane,
     group_heads: &BTreeMap<String, String>,
     workspace_labels: &BTreeMap<String, String>,
-    role: VendorRow,
-    icon_status: Option<AgentStatus>,
 ) {
     let glyph = crate::icons::for_harness(pane.harness);
     let space_head = group_heads
         .get(&pane.workspace_id)
         .is_some_and(|head| head == &pane.pane_id);
     let member = !pane.workspace_id.is_empty() && !space_head;
-    if role == VendorRow::Child {
-        for token in ICON_TOKEN_NAMES {
-            desired.remove(token);
-        }
-        desired.remove("quota_provider");
-        desired.remove("quota_provider_model");
-        desired.remove(NEST_GAP_TOKEN);
-        if member {
-            indent_token(desired, "quota_model");
-        }
+    let mut mark = if member {
+        format!("{GROUP_MEMBER_INDENT}{glyph}")
     } else {
-        let mut mark = if member {
-            format!("{GROUP_MEMBER_INDENT}{glyph}")
-        } else {
-            glyph.to_string()
-        };
-        match icon_status.unwrap_or_else(|| pane.icon_status()) {
-            AgentStatus::Working => mark.push_str(crate::icons::WORKING_TAG),
-            AgentStatus::Done => mark.push_str(crate::icons::DONE_TAG),
-            AgentStatus::Blocked => mark.push_str(crate::icons::BLOCKED_TAG),
-            _ => {}
-        }
-        desired.insert("quota_icon".to_string(), mark);
-        desired.remove("quota_icon_working");
-        desired.remove("quota_icon_done");
-        desired.remove(NEST_GAP_TOKEN);
+        glyph.to_string()
+    };
+    // Every seat paints its own status, a group child included: the head no
+    // longer stands in for a sibling's turn.
+    match pane.icon_status() {
+        AgentStatus::Working => mark.push_str(crate::icons::WORKING_TAG),
+        AgentStatus::Done => mark.push_str(crate::icons::DONE_TAG),
+        AgentStatus::Blocked => mark.push_str(crate::icons::BLOCKED_TAG),
+        _ => {}
     }
+    desired.insert("quota_icon".to_string(), mark);
+    desired.remove("quota_icon_working");
+    desired.remove("quota_icon_done");
+    desired.remove(NEST_GAP_TOKEN);
     desired.remove("quota_pad");
     // Never preserve a previous header: non-heads must omit the token so the
     // report clears it. Blind preserve is what left `ifs` on two panes.
@@ -2519,29 +2453,15 @@ fn identity_is_narrow(content_width: usize) -> bool {
     content_width > 0 && content_width < 22
 }
 
-fn publish_content_width() -> usize {
-    crate::presentation::SidebarShape::new(
-        crate::cli::SidebarLayout::default(),
-        crate::configure::herdr::sidebar_width(),
-    )
-    .content_width
-}
-
+/// `Provider/model` on the icon row for every wide role: a group head and its
+/// children name themselves like a flat pane, so the head spends no extra row
+/// on a provider-only line. A narrow sidebar keeps the model only.
 fn apply_identity(
     tokens: &mut BTreeMap<String, String>,
     identity: &PaneIdentity,
     content_width: usize,
-    role: VendorRow,
 ) {
     let narrow = identity_is_narrow(content_width);
-    if !narrow && role == VendorRow::Head {
-        apply_nested_head_identity(tokens, identity);
-        return;
-    }
-    if !narrow && role == VendorRow::Child {
-        apply_nested_child_identity(tokens, identity);
-        return;
-    }
     if identity.model.is_empty() {
         tokens.remove("quota_model");
         tokens.insert("quota_provider".to_string(), identity.provider.clone());
@@ -2566,62 +2486,40 @@ fn apply_identity(
     }
 }
 
-fn apply_nested_head_identity(tokens: &mut BTreeMap<String, String>, identity: &PaneIdentity) {
-    if identity.model.is_empty() {
-        tokens.remove("quota_model");
-    } else {
-        tokens.insert("quota_model".to_string(), identity.model.clone());
-    }
-    tokens.insert("quota_provider".to_string(), identity.provider.clone());
-    tokens.insert(
-        "quota_provider_model".to_string(),
-        identity.provider.clone(),
-    );
-}
-
-fn apply_nested_head_from_tokens(tokens: &mut BTreeMap<String, String>) {
+/// Rebuild `Provider/model` from previously published tokens, for a pane
+/// whose pass carries no fresh identity. An older build may have left the
+/// model indented on its own row; the indent is dropped with the row.
+fn apply_identity_from_tokens(tokens: &mut BTreeMap<String, String>) {
+    let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    let packed = tokens
+        .get("quota_provider_model")
+        .and_then(|label| label.split_once('/'))
+        .map(|(provider, model)| (provider.to_string(), model.to_string()));
     let provider = tokens
         .get("quota_provider")
-        .cloned()
-        .filter(|value| !value.is_empty())
+        .and_then(|value| non_empty(value))
         .or_else(|| {
-            tokens.get("quota_provider_model").and_then(|label| {
-                label
-                    .split_once('/')
-                    .map(|(provider, _)| provider.to_string())
-            })
-        })
-        .unwrap_or_default();
+            packed
+                .as_ref()
+                .and_then(|(provider, _)| non_empty(provider))
+        });
     let model = tokens
         .get("quota_model")
-        .cloned()
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            tokens.get("quota_provider_model").and_then(|label| {
-                label
-                    .split_once('/')
-                    .map(|(_, model)| model.to_string())
-                    .filter(|model| !model.is_empty())
-            })
-        });
-    if let Some(model) = model {
-        tokens.insert("quota_model".to_string(), model);
+        .map(|value| value.trim_start_matches(['\u{200b}', ' ']))
+        .and_then(non_empty)
+        .or_else(|| packed.as_ref().and_then(|(_, model)| non_empty(model)));
+    if let Some(model) = &model {
+        tokens.insert("quota_model".to_string(), model.clone());
     }
-    if provider.is_empty() {
-        return;
-    }
-    tokens.insert("quota_provider".to_string(), provider.clone());
-    tokens.insert("quota_provider_model".to_string(), provider);
-}
-
-fn indent_token(tokens: &mut BTreeMap<String, String>, name: &str) {
-    let Some(value) = tokens.get(name) else {
+    let Some(provider) = provider else {
         return;
     };
-    if value.is_empty() || value.starts_with('\u{200b}') {
-        return;
-    }
-    tokens.insert(name.to_string(), format!("{GROUP_MEMBER_INDENT}{value}"));
+    let label = match &model {
+        Some(model) => format!("{provider}/{model}"),
+        None => provider.clone(),
+    };
+    tokens.insert("quota_provider".to_string(), provider);
+    tokens.insert("quota_provider_model".to_string(), label);
 }
 
 fn pack_gap_enabled() -> bool {
@@ -2686,40 +2584,6 @@ fn unindent_token(tokens: &mut BTreeMap<String, String>, name: &str) {
         tokens.remove(name);
     } else {
         tokens.insert(name.to_string(), cleaned);
-    }
-}
-
-fn apply_nested_child_identity(tokens: &mut BTreeMap<String, String>, identity: &PaneIdentity) {
-    tokens.remove("quota_provider");
-    tokens.remove("quota_provider_model");
-    if identity.model.is_empty() {
-        tokens.remove("quota_model");
-        return;
-    }
-    tokens.insert("quota_model".to_string(), identity.model.clone());
-}
-
-fn apply_nested_child_from_tokens(tokens: &mut BTreeMap<String, String>) {
-    let model = tokens
-        .get("quota_model")
-        .cloned()
-        .filter(|model| !model.is_empty())
-        .or_else(|| {
-            let label = tokens.get("quota_provider_model")?;
-            if let Some((_, model)) = label.split_once('/') {
-                let model = model.trim();
-                (!model.is_empty()).then(|| model.to_string())
-            } else {
-                let label = label.trim();
-                (!label.is_empty()).then(|| label.to_string())
-            }
-        });
-    tokens.remove("quota_provider");
-    tokens.remove("quota_provider_model");
-    if let Some(model) = model {
-        tokens.insert("quota_model".to_string(), model);
-    } else {
-        tokens.remove("quota_model");
     }
 }
 
@@ -3250,14 +3114,7 @@ mod tests {
             codex_home: crate::model::CodexHome::Canonical,
         };
         let mut desired = BTreeMap::new();
-        apply_group_and_icon(
-            &mut desired,
-            &pane,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            VendorRow::Head,
-            None,
-        );
+        apply_group_and_icon(&mut desired, &pane, &BTreeMap::new(), &BTreeMap::new());
         assert!(!desired.contains_key(NEST_GAP_TOKEN));
     }
 
@@ -3308,10 +3165,6 @@ mod tests {
         let child = nesting.stack.get("w5:pD").expect("child");
         assert!(head < child, "{head} should sort before {child}");
         assert_eq!(&head[..5], &child[..5], "same vendor group prefix");
-        assert_eq!(
-            nesting.header_icon.get("w5:pA").copied(),
-            Some(AgentStatus::Working)
-        );
         assert_eq!(
             nesting.last_children.iter().collect::<Vec<_>>(),
             vec!["w5:pD"]
@@ -3771,7 +3624,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_vendor_header_stays_idle_when_a_session_completes() {
+    fn each_group_seat_paints_only_its_own_status() {
         let head = AgentPane {
             pane_id: "w5:pA".to_string(),
             workspace_id: "w5".to_string(),
@@ -3797,17 +3650,24 @@ mod tests {
             session_summary: String::new(),
             topic: String::new(),
             tokens: BTreeMap::new(),
-            status: AgentStatus::Idle,
+            status: AgentStatus::Working,
             focused: false,
             state_change_seq: 0,
             codex_home: crate::model::CodexHome::Canonical,
         };
-        let inventory = vec![head.clone(), extra];
+        let inventory = vec![head.clone(), extra.clone()];
         let nesting = vendor_nesting(&inventory, &inventory, &[], PanelOrder::Quota);
-        assert_eq!(
-            nesting.header_icon.get("w5:pA").copied(),
-            Some(AgentStatus::Idle)
-        );
+        assert!(nesting.heads.contains("w5:pA") && nesting.children.contains("w5:pD"));
+        let heads = BTreeMap::from([("w5".to_string(), "w5:pA".to_string())]);
+        let icon = |pane: &AgentPane| {
+            let mut desired = BTreeMap::new();
+            apply_group_and_icon(&mut desired, pane, &heads, &BTreeMap::new());
+            desired.remove("quota_icon").unwrap()
+        };
+        // The head shows its own completion, not the child's running turn,
+        // and the child shows its turn on its own row.
+        assert!(icon(&head).ends_with(crate::icons::DONE_TAG));
+        assert!(icon(&extra).ends_with(crate::icons::WORKING_TAG));
     }
 
     #[test]
@@ -3851,19 +3711,11 @@ mod tests {
                 model: "gpt-5.6-codex".to_string(),
             },
             30,
-            VendorRow::Head,
         );
         strip_account_quota_tokens(&mut desired);
         strip_vendor_child_extras(&mut desired);
         let heads = BTreeMap::from([("w5".to_string(), "w5:p1".to_string())]);
-        apply_group_and_icon(
-            &mut desired,
-            &pane,
-            &heads,
-            &BTreeMap::new(),
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut desired, &pane, &heads, &BTreeMap::new());
         // The pane is not the Space head (`w5:p1` is). The bold provider
         // cell would paint as a Space named Codex. The merged name stays on
         // the icon's row via the unbold member cell.
@@ -3912,10 +3764,10 @@ mod tests {
         assert!(!desired.contains_key("quota_model"));
     }
 
-    /// Focus rewrites icons only. A Codex child must keep the mark beside the
-    /// merged name; the nested-child role deletes that mark and indents the row.
+    /// Focus rewrites icons only. Every child keeps its mark beside its own
+    /// merged name; deleting it would leave a working seat with no status.
     #[test]
-    fn focus_icon_rewrite_keeps_a_codex_child_mark_beside_its_name() {
+    fn focus_icon_rewrite_keeps_a_child_mark_beside_its_name() {
         let pane = AgentPane {
             pane_id: "w5:pD".to_string(),
             workspace_id: "w5".to_string(),
@@ -3936,14 +3788,7 @@ mod tests {
             "Codex/gpt-5.6-codex".to_string(),
         )]);
         let heads = BTreeMap::from([("w5".to_string(), "w5:p1".to_string())]);
-        apply_group_and_icon(
-            &mut desired,
-            &pane,
-            &heads,
-            &BTreeMap::new(),
-            icon_role(VendorRow::Child, Harness::Codex),
-            Some(AgentStatus::Idle),
-        );
+        apply_group_and_icon(&mut desired, &pane, &heads, &BTreeMap::new());
         let icon = desired.get("quota_icon").map(String::as_str).unwrap();
         assert!(
             icon.contains(crate::icons::for_harness(Harness::Codex)),
@@ -3955,24 +3800,28 @@ mod tests {
         );
         assert!(!desired[MEMBER_LABEL_TOKEN].starts_with('\u{200b}'));
 
-        let mut nested = BTreeMap::from([
-            ("quota_icon".to_string(), "mark".to_string()),
-            ("quota_model".to_string(), "grok-4".to_string()),
-        ]);
-        let grok = AgentPane {
-            harness: Harness::Grok,
-            ..pane
-        };
-        apply_group_and_icon(
-            &mut nested,
-            &grok,
-            &heads,
-            &BTreeMap::new(),
-            icon_role(VendorRow::Child, Harness::Grok),
-            Some(AgentStatus::Idle),
-        );
-        assert!(!nested.contains_key("quota_icon"));
-        assert!(nested["quota_model"].starts_with('\u{200b}'));
+        for harness in [Harness::Grok, Harness::Claude, Harness::Agy] {
+            let mut nested = BTreeMap::from([(
+                MEMBER_LABEL_TOKEN.to_string(),
+                format!("{}/model", harness.display_name()),
+            )]);
+            let child = AgentPane {
+                harness,
+                status: AgentStatus::Working,
+                ..pane.clone()
+            };
+            apply_group_and_icon(&mut nested, &child, &heads, &BTreeMap::new());
+            let icon = nested.get("quota_icon").map(String::as_str).unwrap();
+            assert!(
+                icon.contains(crate::icons::for_harness(harness)),
+                "{harness:?}"
+            );
+            assert!(
+                icon.ends_with(crate::icons::WORKING_TAG),
+                "{harness:?}: {icon:?}"
+            );
+            assert!(!nested[MEMBER_LABEL_TOKEN].starts_with('\u{200b}'));
+        }
     }
 
     #[test]
@@ -4004,67 +3853,40 @@ mod tests {
             !default_fields.contains_key("quota_model"),
             "packed provider/model identity should still omit the redundant token"
         );
-    }
 
-    #[test]
-    fn wide_vendor_child_omits_provider_and_indents_model() {
-        let mut tokens = BTreeMap::new();
-        apply_identity(
-            &mut tokens,
-            &PaneIdentity {
-                provider: "Grok".to_string(),
-                model: "grok-4.6".to_string(),
+        // A group head names itself on the icon row too, so its model row
+        // would repeat the model on a line of its own.
+        let mut head = BTreeMap::from([("quota_model".to_string(), "gpt-5.2".to_string())]);
+        strip_flat_gauge_model_if_unused(
+            &mut head,
+            RowStyle {
+                fields: FieldSet::all(),
+                ..row
             },
-            30,
-            VendorRow::Child,
+            VendorRow::Head,
         );
-        assert!(!tokens.contains_key("quota_provider"));
-        assert!(!tokens.contains_key("quota_provider_model"));
-        assert_eq!(
-            tokens.get("quota_model").map(String::as_str),
-            Some("grok-4.6")
-        );
-        let pane = AgentPane {
-            pane_id: "w5:pD".to_string(),
-            workspace_id: "w5".to_string(),
-            cwd: String::new(),
-            title: String::new(),
-            harness: Harness::Grok,
-            session: None,
-            session_summary: String::new(),
-            topic: String::new(),
-            tokens: BTreeMap::new(),
-            status: AgentStatus::Idle,
-            focused: false,
-            state_change_seq: 0,
-            codex_home: crate::model::CodexHome::Canonical,
-        };
-        let heads = BTreeMap::from([("w5".to_string(), "w5:p1".to_string())]);
-        let mut desired = tokens.clone();
-        apply_group_and_icon(
-            &mut desired,
-            &pane,
-            &heads,
-            &BTreeMap::new(),
-            VendorRow::Child,
-            None,
-        );
-        assert!(
-            !desired.contains_key("quota_icon")
-                && !desired.contains_key("quota_icon_working")
-                && !desired.contains_key("quota_icon_done"),
-            "child rows have no brand icon: {desired:?}"
-        );
-        assert_eq!(
-            desired.get("quota_model").map(String::as_str),
-            Some(concat!("\u{200b}  ", "grok-4.6")),
-            "child model uses the Space member indent: {desired:?}"
-        );
-        assert!(!desired.contains_key("quota_provider_model"));
+        assert!(!head.contains_key("quota_model"), "{head:?}");
     }
 
     #[test]
-    fn wide_vendor_head_keeps_provider_and_quota_only() {
+    fn a_head_without_identity_packs_provider_and_model_from_tokens() {
+        let mut tokens = BTreeMap::from([(
+            "quota_provider_model".to_string(),
+            "Codex/gpt-5.2".to_string(),
+        )]);
+        apply_identity_from_tokens(&mut tokens);
+        assert_eq!(
+            tokens.get("quota_provider_model").map(String::as_str),
+            Some("Codex/gpt-5.2")
+        );
+        assert_eq!(
+            tokens.get("quota_provider").map(String::as_str),
+            Some("Codex")
+        );
+    }
+
+    #[test]
+    fn wide_vendor_head_keeps_provider_and_model_on_one_row() {
         let mut tokens = BTreeMap::from([
             ("quota_provider".to_string(), "Grok".to_string()),
             (
@@ -4083,12 +3905,11 @@ mod tests {
                 model: "grok-4.6".to_string(),
             },
             30,
-            VendorRow::Head,
         );
         strip_vendor_head_session(&mut tokens);
         assert_eq!(
             tokens.get("quota_provider_model").map(String::as_str),
-            Some("Grok")
+            Some("Grok/grok-4.6")
         );
         assert_eq!(
             tokens.get("quota_model").map(String::as_str),
@@ -4115,7 +3936,6 @@ mod tests {
                 model: "mimo-v2.6-pro".to_string(),
             },
             36,
-            VendorRow::Flat,
         );
         apply_context(
             &mut desired,
@@ -4165,14 +3985,7 @@ mod tests {
         };
         let heads = BTreeMap::from([("w5".to_string(), "w5:p1".to_string())]);
         let mut desired = BTreeMap::new();
-        apply_group_and_icon(
-            &mut desired,
-            &pane,
-            &heads,
-            &BTreeMap::new(),
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut desired, &pane, &heads, &BTreeMap::new());
         assert!(
             desired
                 .get("quota_icon")
@@ -4328,28 +4141,14 @@ mod tests {
 
         let labels = BTreeMap::from([("w1".to_string(), "ifs".to_string())]);
         let mut head_desired = BTreeMap::new();
-        apply_group_and_icon(
-            &mut head_desired,
-            &head,
-            &heads,
-            &labels,
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut head_desired, &head, &heads, &labels);
         assert_eq!(
             head_desired.get("quota_group").map(String::as_str),
             Some("ifs")
         );
 
         let mut sibling_desired = sibling.tokens.clone();
-        apply_group_and_icon(
-            &mut sibling_desired,
-            &sibling,
-            &heads,
-            &labels,
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut sibling_desired, &sibling, &heads, &labels);
         assert!(!sibling_desired.contains_key("quota_group"));
         assert!(
             sibling_desired
@@ -4387,14 +4186,7 @@ mod tests {
             ("quota_icon".to_string(), "stale".to_string()),
             ("quota_icon_done".to_string(), "stale".to_string()),
         ]);
-        apply_group_and_icon(
-            &mut working_desired,
-            &working,
-            &heads,
-            &labels,
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut working_desired, &working, &heads, &labels);
         assert!(
             working_desired.get("quota_icon").is_some_and(|icon| {
                 icon.starts_with(GROUP_MEMBER_INDENT) && icon.contains(crate::icons::WORKING_TAG)
@@ -4408,14 +4200,7 @@ mod tests {
         let mut done = sibling.clone();
         done.status = AgentStatus::Done;
         let mut done_desired = BTreeMap::new();
-        apply_group_and_icon(
-            &mut done_desired,
-            &done,
-            &heads,
-            &labels,
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut done_desired, &done, &heads, &labels);
         assert!(
             done_desired
                 .get("quota_icon")
@@ -4433,14 +4218,7 @@ mod tests {
             "a bare brand icon must be republished when the pane becomes blocked"
         );
         let mut blocked_desired = BTreeMap::new();
-        apply_group_and_icon(
-            &mut blocked_desired,
-            &blocked,
-            &heads,
-            &labels,
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut blocked_desired, &blocked, &heads, &labels);
         assert!(
             blocked_desired
                 .get("quota_icon")
@@ -4457,14 +4235,7 @@ mod tests {
         let mut head_done = head.clone();
         head_done.status = AgentStatus::Done;
         let mut head_done_desired = BTreeMap::new();
-        apply_group_and_icon(
-            &mut head_done_desired,
-            &head_done,
-            &heads,
-            &labels,
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut head_done_desired, &head_done, &heads, &labels);
         let want_head_done = format!(
             "{}{}",
             crate::icons::for_harness(Harness::Codex),
@@ -4480,14 +4251,7 @@ mod tests {
         let mut seen = done.clone();
         seen.focused = true;
         let mut seen_desired = BTreeMap::new();
-        apply_group_and_icon(
-            &mut seen_desired,
-            &seen,
-            &heads,
-            &labels,
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut seen_desired, &seen, &heads, &labels);
         assert!(
             seen_desired
                 .get("quota_icon")
@@ -4502,14 +4266,7 @@ mod tests {
         other.status = AgentStatus::Done;
         other.focused = false;
         let mut other_desired = BTreeMap::new();
-        apply_group_and_icon(
-            &mut other_desired,
-            &other,
-            &heads,
-            &labels,
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut other_desired, &other, &heads, &labels);
         assert!(
             other_desired
                 .get("quota_icon")
@@ -4526,14 +4283,7 @@ mod tests {
             .tokens
             .insert("quota_icon_done".to_string(), "teal".to_string());
         let mut stale_desired = BTreeMap::new();
-        apply_group_and_icon(
-            &mut stale_desired,
-            &stale_token,
-            &heads,
-            &labels,
-            VendorRow::Flat,
-            None,
-        );
+        apply_group_and_icon(&mut stale_desired, &stale_token, &heads, &labels);
         assert!(
             stale_desired.get("quota_icon").is_some_and(|icon| {
                 !icon.contains(crate::icons::DONE_TAG)
@@ -5621,7 +5371,6 @@ mod tests {
                 model: "grok-4.6".to_string(),
             },
             18,
-            VendorRow::Flat,
         );
         assert!(!tokens.contains_key("quota_provider"));
         assert_eq!(tokens.get(HEADROOM_TOKEN).map(String::as_str), Some("086"));

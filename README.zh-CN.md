@@ -24,8 +24,8 @@ Grok、Devin、Cursor、Muse 按厂商；Codex 按进程的 `CODEX_HOME`（Linux
 `CLAUDE_CONFIG_DIR` 配置的账号；Agy 按 statusLine 给出的账号（没有该字段的旧版 Agy 每个标签页各占一行）；omp、Pi、Kilo、OpenCode 按会话实际计费的账号（omp 按
 credential pin，没有 pin 时按为该会话服务的 profile 与已存凭据）。无法确认计费方
 的标签页保留自己的额度行。在 Herdr 自带的 agent 排序下，只有相邻的
-标签页才会共用一行；`quota` 和 `tabs` 排序会把同一账号的标签页画在一起。宽栏下主行只留图标、厂商名和额度，子行无图标，
-只显示 model、topic、cx。Pane titles 默认开启时，topic 这一行是标签名，后面接 pane 会滚动的终端标题。Herdr 只在这个 Space 有多个标签、或这个标签被改过名时才填标签名，所以只剩自动编号 `1` 的 Space 这一行只有标题。设置里的 1 行空格仍隔开不同 agent；同一厂商的嵌套子行贴在一起。窄栏仍平铺。
+标签页才会共用一行；`quota` 和 `tabs` 排序会把同一账号的标签页画在一起。宽栏下主行在同一行显示图标和「厂商/模型」，下面是额度；子行保留自己的图标（带自己的工作/完成颜色）、
+名称、topic、cx，但不重复账号额度行。Pane titles 默认开启时，topic 这一行是标签名，后面接 pane 会滚动的终端标题。Herdr 只在这个 Space 有多个标签、或这个标签被改过名时才填标签名，所以只剩自动编号 `1` 的 Space 这一行只有标题。设置里的 1 行空格仍隔开不同 agent；同一厂商的嵌套子行贴在一起。窄栏仍平铺。
 另一个 Space 里的同厂商仍有自己的额度行。关闭、移动或退出标签页后，剩下的标签页会立即重新分组。Agent
 order 默认按 Space 分组，组内剩余额度最少的优先；`tabs` 改为保持标签页顺序，
 `prefix+shift+o` 在两者之间切换。
@@ -140,8 +140,7 @@ docs/agent-setup.zh-CN.md（中文）或 docs/agent-setup.md（英文）执行�
      kitty：symbol_map 同样范围到同样的字体。WezTerm：把这两个 family
      加进 font_with_fallback。VS Code/Cursor：把两者都追加到
      terminal.integrated.fontFamily。然后重载终端（Ghostty cmd+shift+,，
-     kitty ctrl+shift+f5）。Muse 故意用文本标记 ◈。宽栏里同一厂商的嵌套子行
-     本来就没有图标。1.6.1 之后仍是黄色「?」多半是终端没映射；更旧版本工作态
+     kitty ctrl+shift+f5）。Muse 故意用文本标记 ◈。1.6.1 之后仍是黄色「?」多半是终端没映射；更旧版本工作态
      用了 ZWNJ，需要升级。
    - macOS 上的 Cursor：若 ~/.cursor/cli-config.json 有 authInfo，且没有
      ~/.cursor/.herdr-keychain-approved，先告诉我，再运行
@@ -228,7 +227,7 @@ Claude/Agy 没有可靠的服务账号 ID，因此不跨会话共享观测值。
 
 | 现象 | 检查 |
 | --- | --- |
-| 品牌图标是方框或 `?` | 字体没装上，或当前终端没有把 U+E1A0–U+E1B6 映射到 Herdr Agent Icons Max，或没有把独立的 U+E1B7 映射到 Herdr Agent MiMo——见 [让 Agent 装完整](#让-agent-装完整)。`configure` 之后要重载终端。1.6.1 之前工作态的黄色 `?` 是 ZWNJ 的 bug，先升级。Muse 故意用文本标记 `◈`。宽栏里同一厂商的嵌套子行本来就没有图标。 |
+| 品牌图标是方框或 `?` | 字体没装上，或当前终端没有把 U+E1A0–U+E1B6 映射到 Herdr Agent Icons Max，或没有把独立的 U+E1B7 映射到 Herdr Agent MiMo——见 [让 Agent 装完整](#让-agent-装完整)。`configure` 之后要重载终端。1.6.1 之前工作态的黄色 `?` 是 ZWNJ 的 bug，先升级。Muse 故意用文本标记 `◈`。 |
 | 缺少会话数据 | 运行 `herdr integration status`，对 `not installed` 或 `outdated` 的项执行 `herdr integration install <id>`，再重启对应 agent。Herdr 0.9.5 不再安装 Codex 的 turn hook，Codex 显示 outdated 时同样执行 `herdr integration install codex` |
 | Claude/Agy 缺少额度 | 发送一轮消息，让该会话的 StatusLine 产生观测 |
 | OMP 缺少额度 | 检查 `omp usage --json --redact --provider <id>` |
