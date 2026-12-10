@@ -2207,8 +2207,22 @@ fn is_working_status(status: &str) -> bool {
 fn current_exe_modified() -> Option<SystemTime> {
     std::env::current_exe()
         .ok()
+        .map(live_exe_path)
         .and_then(|path| std::fs::metadata(path).ok())
         .and_then(|meta| meta.modified().ok())
+}
+
+/// After a rebuild on Linux, `current_exe()` reads `/proc/self/exe` of the
+/// unlinked image as `<path> (deleted)`. The upgrade check and the re-exec
+/// need the file now at `<path>`.
+fn live_exe_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    match path
+        .to_str()
+        .and_then(|text| text.strip_suffix(" (deleted)"))
+    {
+        Some(live) if !path.exists() => std::path::PathBuf::from(live),
+        _ => path,
+    }
 }
 
 fn watch_binary_is_newer(started: SystemTime, modified: Option<SystemTime>) -> bool {
@@ -2216,7 +2230,7 @@ fn watch_binary_is_newer(started: SystemTime, modified: Option<SystemTime>) -> b
 }
 
 fn reexec_watch(server: Option<&WatchHerdrEnvironment>, interval_seconds: u64) -> Result<()> {
-    let executable = std::env::current_exe().context("resolve plugin executable")?;
+    let executable = live_exe_path(std::env::current_exe().context("resolve plugin executable")?);
     let mut command = Command::new(executable);
     command.args([
         "watch",
@@ -4254,6 +4268,16 @@ mod tests {
             Some(started - Duration::from_secs(1))
         ));
         assert!(!watch_binary_is_newer(started, None));
+    }
+
+    #[test]
+    fn a_rebuilt_watch_binary_is_read_at_its_live_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("herdr-agent-usage");
+        std::fs::write(&live, b"").unwrap();
+        let unlinked = std::path::PathBuf::from(format!("{} (deleted)", live.display()));
+        assert_eq!(live_exe_path(unlinked), live);
+        assert_eq!(live_exe_path(live.clone()), live);
     }
 
     #[test]

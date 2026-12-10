@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- On Linux a running watcher re-executes after `./install.sh` rebuilds the
+  binary. `current_exe()` named the unlinked image `<path> (deleted)`, so the
+  upgrade check never saw the new file and the watcher kept the old code.
 - **Agy topic.** The sidebar shows the conversation title from Antigravity's
   `annotations/<conversation>.pbtxt`. A subagent pane uses its parent
   conversation's title. With pane titles on, Agy's row uses that summary
