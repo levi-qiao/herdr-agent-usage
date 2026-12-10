@@ -93,7 +93,7 @@ fn agy_fixture_shows_gemini_and_claude_without_a_model_name() {
         .iter()
         .map(|window| window.display_label())
         .collect();
-    assert_eq!(labels, ["g5h", "cla", "g7d"]);
+    assert_eq!(labels, ["g5h", "g7d", "c5h", "c7d"]);
     assert!(
         (snapshot
             .window(WindowKind::FiveHour)
