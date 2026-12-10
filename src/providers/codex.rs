@@ -392,7 +392,11 @@ fn rollout_session_meta_with_started_at(path: &Path) -> Option<(String, String, 
     let payload = entry.get("payload")?;
     let session_id = payload.get("id")?.as_str()?.trim();
     let cwd = payload.get("cwd")?.as_str()?.trim();
-    let started_at = parse_rollout_timestamp(&entry)?;
+    // Codex 0.175 writes the rollout at the first turn or setting change, so
+    // the line's timestamp is that write. The payload keeps the thread's
+    // creation time, which is what a process start is compared with.
+    let started_at =
+        parse_rollout_timestamp(payload).or_else(|| parse_rollout_timestamp(&entry))?;
     (!session_id.is_empty() && !cwd.is_empty())
         .then(|| (session_id.to_string(), cwd.to_string(), started_at))
 }
@@ -515,7 +519,10 @@ fn enrich_local_sessions_at(snapshot: &mut ProviderSnapshot, home: &Path, sessio
     if session_ids.is_empty() {
         return;
     }
-    let mut newest: Option<(u64, Option<String>, ContextUsage)> = None;
+    // Model and context are each the newest known. A session that has only
+    // picked a model has no token count yet, but it names the current model.
+    let mut newest_model: Option<(u64, String)> = None;
+    let mut newest_context: Option<(u64, ContextUsage)> = None;
     let rollout_paths = find_rollout_paths(home, session_ids);
     for session_id in session_ids {
         let Some(path) = rollout_paths.get(session_id) else {
@@ -524,33 +531,35 @@ fn enrich_local_sessions_at(snapshot: &mut ProviderSnapshot, home: &Path, sessio
         let Some(observation) = read_rollout_observation(path, session_id) else {
             continue;
         };
-        if let Some(model) = observation.model.clone() {
-            snapshot.session_models.insert(session_id.clone(), model);
-        }
         let modified = fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |duration| duration.as_secs());
-        let Some(context) = observation.context else {
-            continue;
-        };
-        snapshot
-            .session_contexts
-            .insert(session_id.clone(), context.clone());
-
-        if newest
-            .as_ref()
-            .is_none_or(|(current, _, _)| modified >= *current)
-        {
-            newest = Some((modified, observation.model, context));
+        if let Some(model) = observation.model {
+            snapshot
+                .session_models
+                .insert(session_id.clone(), model.clone());
+            keep_newer(&mut newest_model, modified, model);
+        }
+        if let Some(context) = observation.context {
+            snapshot
+                .session_contexts
+                .insert(session_id.clone(), context.clone());
+            keep_newer(&mut newest_context, modified, context);
         }
     }
-    if let Some((_, model, context)) = newest {
-        if model.is_some() {
-            snapshot.model = model;
-        }
+    if let Some((_, model)) = newest_model {
+        snapshot.model = Some(model);
+    }
+    if let Some((_, context)) = newest_context {
         snapshot.context = Some(context);
+    }
+}
+
+fn keep_newer<T>(slot: &mut Option<(u64, T)>, modified: u64, value: T) {
+    if slot.as_ref().is_none_or(|(seen, _)| modified >= *seen) {
+        *slot = Some((modified, value));
     }
 }
 
@@ -1215,6 +1224,44 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_session_without_a_turn_still_names_the_current_model() {
+        let directory = tempfile::tempdir().unwrap();
+        let rollout_dir = directory.path().join("sessions/2026/08/26");
+        fs::create_dir_all(&rollout_dir).unwrap();
+        let ran = rollout_dir.join("rollout-ran.jsonl");
+        fs::write(
+            &ran,
+            r#"{"type":"turn_context","payload":{"model":"gpt-old"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":25000},"model_context_window":100000}}}
+"#,
+        )
+        .unwrap();
+        let day_ago = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        fs::File::options()
+            .write(true)
+            .open(&ran)
+            .unwrap()
+            .set_modified(day_ago)
+            .unwrap();
+        // `/model` in a fresh pane: a turn context and no token count yet.
+        fs::write(
+            rollout_dir.join("rollout-picked.jsonl"),
+            r#"{"type":"turn_context","payload":{"model":"gpt-new"}}
+"#,
+        )
+        .unwrap();
+        let mut snapshot = ProviderSnapshot::new(Provider::Codex, vec![], 1);
+        enrich_local_sessions_at(
+            &mut snapshot,
+            directory.path(),
+            &["ran".to_string(), "picked".to_string()],
+        );
+        assert_eq!(snapshot.model.as_deref(), Some("gpt-new"));
+        assert!(snapshot.session_contexts.contains_key("ran"));
+        assert!(snapshot.context.is_some());
+    }
+
+    #[test]
     fn enriches_only_rollouts_matching_thread_ids() {
         let directory = tempfile::tempdir().unwrap();
         let rollout_dir = directory.path().join("sessions/2026/08/26");
@@ -1276,6 +1323,28 @@ mod tests {
             )],
         );
         assert_eq!(resolved.get("w1:p1").map(String::as_str), Some("live"));
+    }
+
+    #[test]
+    fn a_lazily_written_rollout_binds_by_its_thread_creation_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let rollouts = directory.path().join("sessions/2026/09/22");
+        fs::create_dir_all(&rollouts).unwrap();
+        // Created at 13:16:40 with the process; first written by `/model` at 13:42:39.
+        fs::write(
+            rollouts.join("rollout-2026-09-22T13-16-40-lazy.jsonl"),
+            serde_json::json!({"type":"session_meta", "timestamp": "2026-09-22T13:42:39Z",
+                "payload":{"id":"lazy","cwd":"/work","timestamp":"2026-09-22T13:16:40Z"}})
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        let resolved = session_ids_for_panes_at(
+            directory.path(),
+            // 2026-09-22T13:16:42Z
+            &[("w1:p1".to_string(), "/work".to_string(), 1_790_083_002)],
+        );
+        assert_eq!(resolved.get("w1:p1").map(String::as_str), Some("lazy"));
     }
 
     /// Sanitized from two Firstmate workers relaunched into reused treehouse

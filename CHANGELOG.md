@@ -8,6 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A Codex pane with no Herdr session id binds to its rollout again on Codex
+  0.175, which writes the rollout only at the first turn or `/model`. The
+  match now uses the thread's creation time from the `session_meta` payload
+  instead of the time that line was written, so the pane shows its own model.
+  Until a pane has a rollout, Codex's fallback model is the newest session's
+  model even when that session has not run a turn yet, instead of the model
+  of an older session that happened to report token usage.
 - **Agy topic.** The sidebar shows the conversation title from Antigravity's
   `annotations/<conversation>.pbtxt`. A subagent pane uses its parent
   conversation's title. With pane titles on, Agy's row uses that summary
