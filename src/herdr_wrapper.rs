@@ -82,6 +82,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         }
     }
 

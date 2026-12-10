@@ -5,7 +5,7 @@ use crate::kilo::{
     AuthReadError as KiloAuthReadError, KiloPaths, SessionEvidence as KiloSessionEvidence,
     SessionLookup as KiloSessionLookup,
 };
-use crate::model::{BillingTarget, ContextUsage, Harness, Provider, Resolution};
+use crate::model::{BillingTarget, CodexHome, ContextUsage, Harness, Provider, Resolution};
 use crate::opencode::{
     classify_opencode_with_console, console_credential, env_go_key_present, lookup_session,
     model_context_window, read_auth, AuthReadError, OpenCodePaths, SessionEvidence, SessionLookup,
@@ -37,12 +37,14 @@ pub struct ResolvedPane {
 
 pub fn resolve_with_identity(pane: &AgentPane) -> ResolvedPane {
     let resolution = match pane.harness {
-        Harness::Codex => {
-            Resolution::Subscription(match crate::herdr::codex_pane_home(&pane.pane_id) {
-                Some(home) => BillingTarget::codex_home(&home),
-                None => BillingTarget::original_four(Provider::Codex),
-            })
-        }
+        // A home that could not be read is not the plugin's own login.
+        Harness::Codex => match &pane.codex_home {
+            CodexHome::Canonical => {
+                Resolution::Subscription(BillingTarget::original_four(Provider::Codex))
+            }
+            CodexHome::Other(home) => Resolution::Subscription(BillingTarget::codex_home(home)),
+            CodexHome::Unknown => Resolution::Indeterminate,
+        },
         Harness::Grok
         | Harness::Claude
         | Harness::Agy
@@ -398,6 +400,7 @@ mod tests {
             status: AgentStatus::Idle,
             focused: false,
             state_change_seq: 0,
+            codex_home: crate::model::CodexHome::Canonical,
         }
     }
 
@@ -762,6 +765,26 @@ mod tests {
         // Not refreshed through the provider list, which reads the canonical login.
         assert_eq!(alt.original_provider(), None);
         assert_eq!(canonical.original_provider(), Some(Provider::Codex));
+    }
+
+    #[test]
+    fn a_codex_pane_routes_by_the_home_its_process_runs_with() {
+        let home = std::path::Path::new("/home/u/.codex-alt");
+        let route = |codex_home| {
+            let mut pane = pane(Harness::Codex, None);
+            pane.codex_home = codex_home;
+            resolve_with_identity(&pane).resolution
+        };
+        assert_eq!(
+            route(CodexHome::Other(home.to_path_buf())),
+            Resolution::Subscription(BillingTarget::codex_home(home))
+        );
+        assert_eq!(
+            route(CodexHome::Canonical),
+            Resolution::Subscription(BillingTarget::original_four(Provider::Codex))
+        );
+        // A home that could not be read is never billed as the plugin's login.
+        assert_eq!(route(CodexHome::Unknown), Resolution::Indeterminate);
     }
 
     #[test]

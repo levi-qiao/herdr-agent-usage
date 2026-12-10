@@ -1,7 +1,7 @@
 use crate::cache::CacheStore;
 use crate::model::{
-    CacheTotals, CacheUsage, ContextUsage, Provider, ProviderSnapshot, ResetAt, UsageWindow,
-    WindowKind,
+    CacheTotals, CacheUsage, CodexHome, ContextUsage, Provider, ProviderSnapshot, ResetAt,
+    UsageWindow, WindowKind,
 };
 use crate::providers::ProviderError;
 use anyhow::{Context, Result};
@@ -171,9 +171,7 @@ pub fn fetch_for_sessions_in_home(home: &Path, session_ids: &[String]) -> Result
 
 fn fetch(home: Option<&Path>, session_ids: &[String]) -> Result<ProviderSnapshot> {
     let mut command = codex_command();
-    if let Some(home) = home {
-        command.env("CODEX_HOME", home);
-    }
+    point_at_home(&mut command, home);
     command
         .args(["app-server", "--stdio"])
         .stdin(Stdio::piped())
@@ -441,6 +439,17 @@ fn terminate(child: &Mutex<Option<Child>>) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Run the child against another home's login. An inherited
+/// `CODEX_AUTH_FILE` would still authenticate it as the plugin's own file
+/// while the snapshot is stamped from `<home>/auth.json`, so it is cleared.
+fn point_at_home(command: &mut Command, home: Option<&Path>) {
+    if let Some(home) = home {
+        command
+            .env("CODEX_HOME", home)
+            .env_remove("CODEX_AUTH_FILE");
+    }
 }
 
 fn fetch_from_process(
@@ -984,15 +993,28 @@ fn codex_home() -> Result<PathBuf> {
         .unwrap_or_else(|| home.join(".codex")))
 }
 
-/// The home of a running Codex process (`CODEX_HOME`, else `$HOME/.codex`)
-/// when it is not the plugin's own, such as the `~/.codex-alt` a wrapper
-/// exports. Read from `/proc/<pid>/environ`, so Linux only; `None` keeps the
-/// process on the canonical login.
-pub fn process_home(pid: u64) -> Option<PathBuf> {
-    let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let home = canonical_path(&home_from_environ(&environ)?);
-    let own = codex_home().ok().map(|path| canonical_path(&path));
-    (own.as_ref() != Some(&home)).then_some(home)
+/// The login of a running Codex process: its `CODEX_HOME`, else
+/// `$HOME/.codex`, compared with the plugin's own. Read from
+/// `/proc/<pid>/environ`; a read that fails is `Unknown`, never canonical.
+pub fn process_home(pid: u64) -> CodexHome {
+    let Ok(environ) = fs::read(format!("/proc/{pid}/environ")) else {
+        return CodexHome::Unknown;
+    };
+    let Some(home) = home_from_environ(&environ) else {
+        return CodexHome::Unknown;
+    };
+    let Ok(own) = codex_home() else {
+        return CodexHome::Unknown;
+    };
+    classify_home(canonical_path(&home), canonical_path(&own))
+}
+
+fn classify_home(home: PathBuf, own: PathBuf) -> CodexHome {
+    if home == own {
+        CodexHome::Canonical
+    } else {
+        CodexHome::Other(home)
+    }
 }
 
 /// Only `CODEX_HOME` and `HOME` are taken from the environment.
@@ -1082,6 +1104,41 @@ pub fn account_is_chatgpt(value: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn another_home_is_its_own_login_and_the_same_home_is_canonical() {
+        assert_eq!(
+            classify_home(PathBuf::from("/u/.codex"), PathBuf::from("/u/.codex")),
+            CodexHome::Canonical
+        );
+        assert_eq!(
+            classify_home(PathBuf::from("/u/.codex-alt"), PathBuf::from("/u/.codex")),
+            CodexHome::Other(PathBuf::from("/u/.codex-alt"))
+        );
+        // No such process: nothing was read, so nothing is proved.
+        assert_eq!(process_home(u64::from(u32::MAX) + 1), CodexHome::Unknown);
+    }
+
+    #[test]
+    fn a_home_child_never_inherits_the_plugins_auth_file() {
+        let mut command = Command::new("codex");
+        point_at_home(&mut command, Some(Path::new("/u/.codex-alt")));
+        let envs = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(envs["CODEX_HOME"].as_deref(), Some("/u/.codex-alt"));
+        assert_eq!(envs["CODEX_AUTH_FILE"], None);
+
+        let mut canonical = Command::new("codex");
+        point_at_home(&mut canonical, None);
+        assert_eq!(canonical.get_envs().count(), 0);
+    }
 
     #[test]
     fn a_process_home_is_its_codex_home_else_home_dot_codex() {

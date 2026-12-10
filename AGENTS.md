@@ -168,9 +168,16 @@ at all, so a failed key beside a working one is invisible and not counted.
   `$HOME/.codex`. Herdr gives a fresh Codex pane no session id, so the
   process is the evidence. Another home is a `codex-home` target, hashed by
   path, fetched by an app-server child with that `CODEX_HOME` and stamped
-  from that home's `auth.json`; it gets its own row. Its rollouts (model,
-  context, a sessionless pane's session id) are read under that home too. Where the environment
-  cannot be read (not Linux) the pane stays canonical.
+  from that home's `auth.json` (the child's inherited `CODEX_AUTH_FILE` is
+  cleared); it gets its own row. Its rollouts (model, context, a sessionless
+  pane's session id) are read under that home too, and its refresh names
+  every visible session on that home, as the canonical one does. The home is
+  `AgentPane::codex_home`, set once per inventory read from the same
+  `process-info` that recovers a sessionless pane's session; routing and
+  `quota_scope` only read it and never spawn. Off Linux every pane is
+  canonical and nothing is read. On Linux a failed `process-info` or environ
+  read is `Unknown`, not canonical: the pane routes `Indeterminate`, keeps the
+  rows it already shows, shares no row, and is matched to no rollout.
 - Claude/Agy StatusLine has no reliable serving-account ID. New observations
   carry `session_quota_only`; they never share windows by profile directory.
   Rebuild old mailboxes from their raw payload, not merged profile windows.

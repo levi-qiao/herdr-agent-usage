@@ -62,8 +62,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `CODEX_HOME=~/.codex-alt`) shows that login's quota on its own row
   instead of nesting under the canonical login's numbers. The home is read
   from the pane's foreground Codex process, so it works before Herdr
-  reports a session id. Linux only; elsewhere every Codex pane keeps the
-  canonical login.
+  reports a session id. A pane whose process cannot be read keeps what it
+  already shows rather than taking the plugin's own login. Linux only;
+  elsewhere every Codex pane keeps the canonical login.
 - Optional **Hack Herdr Nerd Font** for iTerm2: a release bundle combines
   Hack Nerd Font with all 29 bundled Herdr marks without changing plugin or
   terminal settings. The repository keeps the reproducible builder and

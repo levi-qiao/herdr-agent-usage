@@ -182,6 +182,20 @@ impl Harness {
     }
 }
 
+/// Which Codex login a pane's foreground process runs with.
+///
+/// `Unknown` is not the canonical login: a failed `process-info` or environ
+/// read proves nothing, so such a pane keeps what it already shows instead
+/// of taking the plugin's own account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexHome {
+    /// The plugin's own `CODEX_HOME` (and every pane off Linux).
+    Canonical,
+    /// Another home, such as the `~/.codex-alt` a wrapper exports.
+    Other(std::path::PathBuf),
+    Unknown,
+}
+
 /// Opaque local identity for a credential store. Not a token, path, or account id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CredentialScope(&'static str);
