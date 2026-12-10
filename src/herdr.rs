@@ -584,8 +584,57 @@ fn attach_codex_sessions(panes: &mut [AgentPane]) {
     attach_codex_sessions_with(
         panes,
         |pane_id| started.get(pane_id).copied(),
-        crate::providers::codex::session_ids_for_panes,
+        codex_session_ids_by_home,
     );
+}
+
+/// The non-canonical home of the Codex in the foreground of a pane.
+///
+/// Herdr gives a fresh Codex pane no session id, so the login comes from the
+/// process itself. Routing and row grouping both ask during one pass, so the
+/// answer is kept for two seconds.
+pub(crate) fn codex_pane_home(pane_id: &str) -> Option<std::path::PathBuf> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    type Homes = BTreeMap<String, (Instant, Option<std::path::PathBuf>)>;
+    static HOMES: Mutex<Homes> = Mutex::new(BTreeMap::new());
+    const FRESH: Duration = Duration::from_secs(2);
+
+    // Unit tests never ask a live Herdr about a fixture pane id, and a partial
+    // install never inspects the processes of an agent it does not track.
+    if cfg!(test) || !crate::cli::AgentSelection::from_args_or_env(&[]).contains(&Harness::Codex) {
+        return None;
+    }
+    let mut homes = HOMES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    homes.retain(|_, (seen, _)| seen.elapsed() < FRESH);
+    if let Some((_, home)) = homes.get(pane_id) {
+        return home.clone();
+    }
+    let home = codex_foreground_process(pane_id)
+        .and_then(|process| process.get("pid")?.as_u64())
+        .and_then(crate::providers::codex::process_home);
+    homes.insert(pane_id.to_string(), (Instant::now(), home.clone()));
+    home
+}
+
+/// A pane's rollout is under its own Codex home, never another login's.
+fn codex_session_ids_by_home(panes: &[(String, String, u64)]) -> BTreeMap<String, String> {
+    let mut by_home = BTreeMap::<_, Vec<_>>::new();
+    for pane in panes {
+        by_home
+            .entry(codex_pane_home(&pane.0))
+            .or_default()
+            .push(pane.clone());
+    }
+    by_home
+        .into_iter()
+        .flat_map(|(home, panes)| match home {
+            Some(home) => crate::providers::codex::session_ids_for_panes_at(&home, &panes),
+            None => crate::providers::codex::session_ids_for_panes(&panes),
+        })
+        .collect()
 }
 
 fn codex_foreground_process(pane_id: &str) -> Option<Value> {
@@ -1944,9 +1993,13 @@ impl PayerEvidence {
 fn quota_scope(pane: &AgentPane, evidence: &PayerEvidence) -> Option<String> {
     match pane.harness {
         // Each collector reads the one login on this machine.
-        Harness::Grok | Harness::Codex | Harness::Devin | Harness::Cursor | Harness::Muse => {
-            Some(String::new())
-        }
+        Harness::Grok | Harness::Devin | Harness::Cursor | Harness::Muse => Some(String::new()),
+        // One login per Codex home.
+        Harness::Codex => Some(
+            codex_pane_home(&pane.pane_id)
+                .map(|home| crate::model::BillingTarget::codex_home(&home).cache_identity())
+                .unwrap_or_default(),
+        ),
         // Its statusLine names no account; the hook's stamp does.
         Harness::Claude => evidence.claude_account(pane.session.as_ref()?.id()?),
         // Its statusLine names no account, and nothing stamps one.

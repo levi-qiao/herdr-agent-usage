@@ -160,7 +160,20 @@ fn parse_reset(value: &Value) -> Option<ResetAt> {
 /// the refresh path supplies pane session ids so an older pane is not lost
 /// behind the bounded `thread/list` page.
 pub fn fetch_for_sessions(session_ids: &[String]) -> Result<ProviderSnapshot> {
+    fetch(None, session_ids)
+}
+
+/// Quota for a login kept in another `CODEX_HOME`. The app-server child runs
+/// against that home, so it reads that login and its sessions.
+pub fn fetch_for_sessions_in_home(home: &Path, session_ids: &[String]) -> Result<ProviderSnapshot> {
+    fetch(Some(home), session_ids)
+}
+
+fn fetch(home: Option<&Path>, session_ids: &[String]) -> Result<ProviderSnapshot> {
     let mut command = codex_command();
+    if let Some(home) = home {
+        command.env("CODEX_HOME", home);
+    }
     command
         .args(["app-server", "--stdio"])
         .stdin(Stdio::piped())
@@ -193,7 +206,7 @@ pub fn fetch_for_sessions(session_ids: &[String]) -> Result<ProviderSnapshot> {
         terminate(&watchdog);
     });
 
-    let result = fetch_from_process(&mut input, &mut output, session_ids);
+    let result = fetch_from_process(&mut input, &mut output, session_ids, home);
     terminate(&child);
     result
 }
@@ -276,7 +289,8 @@ pub fn session_ids_for_panes(panes: &[(String, String, u64)]) -> BTreeMap<String
     session_ids_for_panes_at(&home, panes)
 }
 
-fn session_ids_for_panes_at(
+/// Same as [`session_ids_for_panes`], for the rollouts under another home.
+pub fn session_ids_for_panes_at(
     home: &Path,
     panes: &[(String, String, u64)],
 ) -> BTreeMap<String, String> {
@@ -433,6 +447,7 @@ fn fetch_from_process(
     input: &mut ChildStdin,
     output: &mut BufReader<impl std::io::Read>,
     requested_session_ids: &[String],
+    home: Option<&Path>,
 ) -> Result<ProviderSnapshot> {
     write_rpc(
         input,
@@ -458,7 +473,13 @@ fn fetch_from_process(
     let limits = read_rpc(output, 3)?;
     let mut snapshot =
         parse_rate_limits(&limits, CacheStore::now_unix()).map_err(anyhow::Error::from)?;
-    snapshot.account_id = current_account_id().or_else(|| account_id_from_rpc(&account));
+    let auth = home
+        .map(|home| home.join("auth.json"))
+        .or_else(|| auth_path().ok());
+    snapshot.account_id = auth
+        .as_deref()
+        .and_then(account_id_from_auth)
+        .or_else(|| account_id_from_rpc(&account));
 
     // Session previews come from Codex's local state database. This is one
     // bounded read in the same app-server process as the quota request; it
@@ -482,7 +503,7 @@ fn fetch_from_process(
             }
         }
     }
-    enrich_local_sessions(&mut snapshot, &session_ids);
+    enrich_local_sessions(&mut snapshot, &session_ids, home);
     Ok(snapshot)
 }
 
@@ -508,8 +529,12 @@ fn parse_thread_ids(value: &Value) -> Vec<String> {
 /// above does not expose live token usage, while the rollout tail does. We
 /// never resume a thread, read prompt text into memory, or scan every pane's
 /// output; only the matching JSONL filenames are opened.
-fn enrich_local_sessions(snapshot: &mut ProviderSnapshot, session_ids: &[String]) {
-    let Some(home) = codex_home().ok() else {
+fn enrich_local_sessions(
+    snapshot: &mut ProviderSnapshot,
+    session_ids: &[String],
+    home: Option<&Path>,
+) {
+    let Some(home) = home.map(Path::to_path_buf).or_else(|| codex_home().ok()) else {
         return;
     };
     enrich_local_sessions_at(snapshot, &home, session_ids);
@@ -959,6 +984,36 @@ fn codex_home() -> Result<PathBuf> {
         .unwrap_or_else(|| home.join(".codex")))
 }
 
+/// The home of a running Codex process (`CODEX_HOME`, else `$HOME/.codex`)
+/// when it is not the plugin's own, such as the `~/.codex-alt` a wrapper
+/// exports. Read from `/proc/<pid>/environ`, so Linux only; `None` keeps the
+/// process on the canonical login.
+pub fn process_home(pid: u64) -> Option<PathBuf> {
+    let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let home = canonical_path(&home_from_environ(&environ)?);
+    let own = codex_home().ok().map(|path| canonical_path(&path));
+    (own.as_ref() != Some(&home)).then_some(home)
+}
+
+/// Only `CODEX_HOME` and `HOME` are taken from the environment.
+fn home_from_environ(environ: &[u8]) -> Option<PathBuf> {
+    let var = |name: &[u8]| {
+        environ
+            .split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(name))
+            .filter(|value| !value.is_empty())
+            .and_then(|value| std::str::from_utf8(value).ok())
+    };
+    match var(b"CODEX_HOME=") {
+        Some(home) => Some(PathBuf::from(home)),
+        None => Some(PathBuf::from(var(b"HOME=")?).join(".codex")),
+    }
+}
+
+fn canonical_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub fn current_account_id() -> Option<String> {
     account_id_from_auth(&auth_path().ok()?)
 }
@@ -1027,6 +1082,29 @@ pub fn account_is_chatgpt(value: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_process_home_is_its_codex_home_else_home_dot_codex() {
+        let environ = |vars: &[&str]| {
+            vars.iter()
+                .map(|var| format!("{var}\0"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            home_from_environ(environ(&["HOME=/u", "CODEX_HOME=/u/.codex-alt"]).as_bytes()),
+            Some(PathBuf::from("/u/.codex-alt"))
+        );
+        assert_eq!(
+            home_from_environ(environ(&["CODEX_HOME=", "HOME=/u"]).as_bytes()),
+            Some(PathBuf::from("/u/.codex"))
+        );
+        // A variable whose name only ends with the key is not the key.
+        assert_eq!(
+            home_from_environ(environ(&["MY_CODEX_HOME=/x", "HOME=/u"]).as_bytes()),
+            Some(PathBuf::from("/u/.codex"))
+        );
+        assert_eq!(home_from_environ(environ(&["PATH=/bin"]).as_bytes()), None);
+    }
 
     #[test]
     fn selects_codex_windows_by_duration_not_position() {

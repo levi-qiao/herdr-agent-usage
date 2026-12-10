@@ -163,6 +163,14 @@ at all, so a failed key beside a working one is invisible and not counted.
   and the session id still comes from `herdr integration install codex`. Do not
   put those turn hooks back. An `outdated` Codex line is updated by reinstalling
   that integration, not by a change in this plugin.
+- A Codex pane's login is the home of its foreground Codex process
+  (`herdr pane process-info`): `CODEX_HOME` from `/proc/<pid>/environ`, else
+  `$HOME/.codex`. Herdr gives a fresh Codex pane no session id, so the
+  process is the evidence. Another home is a `codex-home` target, hashed by
+  path, fetched by an app-server child with that `CODEX_HOME` and stamped
+  from that home's `auth.json`; it gets its own row. Its rollouts (model,
+  context, a sessionless pane's session id) are read under that home too. Where the environment
+  cannot be read (not Linux) the pane stays canonical.
 - Claude/Agy StatusLine has no reliable serving-account ID. New observations
   carry `session_quota_only`; they never share windows by profile directory.
   Rebuild old mailboxes from their raw payload, not merged profile windows.

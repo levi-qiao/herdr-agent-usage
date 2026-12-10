@@ -5,7 +5,7 @@ use crate::kilo::{
     AuthReadError as KiloAuthReadError, KiloPaths, SessionEvidence as KiloSessionEvidence,
     SessionLookup as KiloSessionLookup,
 };
-use crate::model::{BillingTarget, ContextUsage, Harness, Resolution};
+use crate::model::{BillingTarget, ContextUsage, Harness, Provider, Resolution};
 use crate::opencode::{
     classify_opencode_with_console, console_credential, env_go_key_present, lookup_session,
     model_context_window, read_auth, AuthReadError, OpenCodePaths, SessionEvidence, SessionLookup,
@@ -37,8 +37,13 @@ pub struct ResolvedPane {
 
 pub fn resolve_with_identity(pane: &AgentPane) -> ResolvedPane {
     let resolution = match pane.harness {
-        Harness::Codex
-        | Harness::Grok
+        Harness::Codex => {
+            Resolution::Subscription(match crate::herdr::codex_pane_home(&pane.pane_id) {
+                Some(home) => BillingTarget::codex_home(&home),
+                None => BillingTarget::original_four(Provider::Codex),
+            })
+        }
+        Harness::Grok
         | Harness::Claude
         | Harness::Agy
         | Harness::Devin
@@ -743,6 +748,20 @@ mod tests {
         assert!(!antigravity.cache_identity().contains("google-antigravity"));
         assert_eq!(omp.credential_scope, CredentialScope::OMP_STORE);
         assert_eq!(omp.original_provider(), None);
+    }
+
+    #[test]
+    fn a_codex_home_target_caches_apart_from_the_canonical_collector() {
+        let alt = BillingTarget::codex_home(std::path::Path::new("/home/u/.codex-alt"));
+        let work = BillingTarget::codex_home(std::path::Path::new("/home/u/.codex-work"));
+        let canonical = BillingTarget::original_four(Provider::Codex);
+        assert_ne!(alt.cache_identity(), canonical.cache_identity());
+        assert_ne!(alt.cache_identity(), work.cache_identity());
+        assert!(!alt.cache_identity().contains("codex-alt"));
+        assert_eq!(alt.billing, Provider::Codex);
+        // Not refreshed through the provider list, which reads the canonical login.
+        assert_eq!(alt.original_provider(), None);
+        assert_eq!(canonical.original_provider(), Some(Provider::Codex));
     }
 
     #[test]

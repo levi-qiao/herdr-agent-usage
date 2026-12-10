@@ -1126,6 +1126,11 @@ fn resolved_pane_tokens(
         {
             omp_quota(cache, &target, omp.as_ref(), now, row, force)
         }
+        Resolution::Subscription(target)
+            if target.credential_scope == CredentialScope::CODEX_HOME =>
+        {
+            codex_home_quota(cache, &target, pane, now, row, force)?
+        }
         Resolution::Subscription(target) => {
             if let Some(provider) = target.original_provider() {
                 let snapshot = provider_snapshot_for_display(cache, provider)?;
@@ -1206,6 +1211,73 @@ fn resolved_pane_tokens(
         context,
         show_account_quota: true,
     }))
+}
+
+/// Quota for a Codex pane whose process runs with another `CODEX_HOME`.
+///
+/// One app-server request per debounce window per home, cached apart from the
+/// canonical Codex snapshot and accepted only for that home's current login.
+fn codex_home_quota(
+    cache: &CacheStore,
+    target: &BillingTarget,
+    pane: &AgentPane,
+    now: u64,
+    row: RowStyle,
+    force: bool,
+) -> Result<Option<PaneQuotaUpdate>> {
+    let Some(home) = crate::herdr::codex_pane_home(&pane.pane_id) else {
+        return Ok(None);
+    };
+    if BillingTarget::codex_home(&home) != *target {
+        return Ok(None);
+    }
+    let auth = home.join("auth.json");
+    let account = codex::account_id_from_auth(&auth);
+    let mtime = CacheStore::file_mtime_unix(&auth);
+    let session_id = pane.session.as_ref().and_then(|session| session.id());
+    let mut snapshot = cache.load_target(target)?;
+    let debounced = cache.should_debounce_target(target, now, 60)?;
+    if !debounce_reuses_snapshot(
+        force,
+        debounced,
+        snapshot.as_ref(),
+        account.as_deref(),
+        mtime,
+        now,
+    ) {
+        if let Some(fresh) = refresh_codex_home(cache, target, &home, session_id, now) {
+            snapshot = Some(fresh);
+        }
+    }
+    let usable = snapshot
+        .as_ref()
+        .filter(|snapshot| snapshot.usable_for_account(account.as_deref(), mtime));
+    Ok(tokens_for_loaded_snapshot(
+        Provider::Codex,
+        snapshot.as_ref(),
+        usable,
+        now,
+        session_id,
+        row,
+    )
+    .map(|values| PaneQuotaUpdate::Replace(Box::new(values))))
+}
+
+/// A failed request keeps the last snapshot; the marker is written first so
+/// it is not retried on every event.
+fn refresh_codex_home(
+    cache: &CacheStore,
+    target: &BillingTarget,
+    home: &std::path::Path,
+    session_id: Option<&str>,
+    now: u64,
+) -> Option<ProviderSnapshot> {
+    let _lease = cache.try_lock_target_refresh(target).ok()??;
+    cache.mark_refresh_target(target, now).ok()?;
+    let session_ids = Vec::from_iter(session_id.map(str::to_string));
+    let snapshot = codex::fetch_for_sessions_in_home(home, &session_ids).ok()?;
+    cache.save_target(target, &snapshot).ok()?;
+    Some(snapshot)
 }
 
 /// Quota for an omp pane, from omp's own usage layer.
