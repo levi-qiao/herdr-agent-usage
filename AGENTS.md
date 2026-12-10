@@ -171,7 +171,10 @@ at all, so a failed key beside a working one is invisible and not counted.
   from that home's `auth.json` (the child's inherited `CODEX_AUTH_FILE` is
   cleared); it gets its own row. Its rollouts (model, context, a sessionless
   pane's session id) are read under that home too, and its refresh names
-  every visible session on that home, as the canonical one does. The home is
+  every visible session on that home, as the canonical one does. An event
+  names one pane; the session list is the inventory the sibling pass already
+  reads, with that pane overlaid so its own session replaces a stale copy.
+  The home is
   `AgentPane::codex_home`, set once per inventory read from the same
   `process-info` that recovers a sessionless pane's session; routing and
   `quota_scope` only read it and never spawn. Off Linux every pane is

@@ -945,7 +945,11 @@ fn handle_named_pane(
         }
     }
     let row = publish_row(cache);
-    let home_sessions = codex_home_sessions(&panes);
+    // The sibling pass below reads this same inventory. Take it first so the
+    // home snapshot is written with every visible session, before the
+    // debounce marker makes a later pass keep the short list.
+    let inventory = panes_for_vendor_rows(&panes);
+    let home_sessions = codex_home_sessions(&inventory);
     let tokens = resolved_pane_tokens(
         cache,
         &mut panes[0],
@@ -969,7 +973,8 @@ fn handle_named_pane(
     // what makes the alert land at the end of the turn that spent the quota
     // rather than at the next poll.
     notify_low_quota(cache, &tokens);
-    sync_vendor_row_siblings(cache, row, &mut tokens, &mut panes)?;
+    let inventory = overlay_live_panes(inventory, &panes);
+    sync_vendor_row_siblings(cache, row, &mut tokens, &mut panes, &inventory)?;
     // Completion colour must land even if this pane is scrolled: the scroll
     // guard exists to protect reading transcript, not to leave a stale glyph.
     publish_status_icons(&panes, &tokens, CacheStore::now_millis(), row)
@@ -1960,7 +1965,11 @@ fn publish_resolved(
     let now = CacheStore::now_unix();
     let row = publish_row(cache);
     let mut refreshed_targets = Vec::new();
-    let home_sessions = codex_home_sessions(panes);
+    // `panes` may be one workspace. The shared home snapshot still has to
+    // name every visible session, or a sibling outside this pass falls off
+    // the capped `thread/list` page for the whole debounce.
+    let inventory = panes_for_vendor_rows(panes);
+    let home_sessions = codex_home_sessions(&inventory);
     for pane in panes.iter_mut() {
         let resolved = route::resolve_with_identity(pane);
         let force_target = if let Resolution::Subscription(target) = &resolved.resolution {
@@ -1991,7 +2000,8 @@ fn publish_resolved(
     }
     notify_low_quota(cache, &tokens);
     let mut publish_panes = panes.to_vec();
-    sync_vendor_row_siblings(cache, row, &mut tokens, &mut publish_panes)?;
+    let inventory = overlay_live_panes(inventory, &publish_panes);
+    sync_vendor_row_siblings(cache, row, &mut tokens, &mut publish_panes, &inventory)?;
     if allow_icon_while_scrolled {
         publish_pane_tokens_with_scrolled_icons(
             &publish_panes,
@@ -2004,12 +2014,10 @@ fn publish_resolved(
     }
 }
 
-/// Overlay this pass's fresher focus/status onto the full agent list so an
-/// event that names one pane still sees same-space siblings.
-fn panes_for_vendor_rows(live: &[AgentPane]) -> Vec<AgentPane> {
-    let Ok(mut inventory) = list_agent_panes() else {
-        return live.to_vec();
-    };
+/// Overlay this pass's fresher focus, status, and session onto an inventory
+/// read. An empty inventory is a failed or vacant list: the pass itself is
+/// all that is known.
+fn overlay_live_panes(mut inventory: Vec<AgentPane>, live: &[AgentPane]) -> Vec<AgentPane> {
     if inventory.is_empty() {
         return live.to_vec();
     }
@@ -2026,6 +2034,15 @@ fn panes_for_vendor_rows(live: &[AgentPane]) -> Vec<AgentPane> {
     inventory
 }
 
+/// Overlay this pass's fresher focus/status onto the full agent list so an
+/// event that names one pane still sees same-space siblings.
+fn panes_for_vendor_rows(live: &[AgentPane]) -> Vec<AgentPane> {
+    match list_agent_panes() {
+        Ok(inventory) => overlay_live_panes(inventory, live),
+        Err(_) => live.to_vec(),
+    }
+}
+
 /// Mark the current pass, then republish same-Space extras whose account
 /// windows still disagree with the representative. An event that only names
 /// one Grok would otherwise leave a sibling showing duplicate 5h/7d/30d.
@@ -2039,13 +2056,13 @@ fn sync_vendor_row_siblings(
     row: RowStyle,
     tokens: &mut Vec<PaneTokens>,
     panes: &mut Vec<AgentPane>,
+    inventory: &[AgentPane],
 ) -> Result<()> {
-    let inventory = panes_for_vendor_rows(panes);
-    let home_sessions = codex_home_sessions(&inventory);
+    let home_sessions = codex_home_sessions(inventory);
     let order = crate::herdr::panel_order();
     let enabled = AgentSelection::from_args_or_env(&[]);
     let now = CacheStore::now_unix();
-    for mut pane in left_behind_panes(&inventory, panes, order) {
+    for mut pane in left_behind_panes(inventory, panes, order) {
         if !enabled.contains(&pane.harness) {
             continue;
         }
@@ -2058,8 +2075,8 @@ fn sync_vendor_row_siblings(
         panes.push(pane);
         tokens.push(pane_tokens);
     }
-    mark_one_quota_row_per_vendor(tokens, &inventory, order);
-    for extra in vendor_row_sync_extras(tokens, &inventory, order) {
+    mark_one_quota_row_per_vendor(tokens, inventory, order);
+    for extra in vendor_row_sync_extras(tokens, inventory, order) {
         if let Some(pane) = inventory
             .iter()
             .find(|pane| pane.pane_id == extra.pane_id)
@@ -2615,6 +2632,46 @@ mod tests {
                 ),
                 ("/u/.codex-work".into(), vec![]),
             ])
+        );
+    }
+
+    #[test]
+    fn an_event_home_refresh_names_sibling_sessions_and_keeps_the_events_own() {
+        let alt = CodexHome::Other("/u/.codex-alt".into());
+        let event = codex_test_pane("w1:p1", alt.clone(), Some("alt-live"));
+        let inventory = vec![
+            codex_test_pane("w1:p1", alt.clone(), Some("alt-stale")),
+            codex_test_pane("w1:p2", CodexHome::Canonical, Some("canonical")),
+            codex_test_pane("w1:p3", alt.clone(), Some("alt-2")),
+            codex_test_pane("w1:p5", CodexHome::Unknown, Some("unknown")),
+        ];
+        // The named pane replaces its inventory copy. A sibling on the same
+        // home stays. The canonical login and an unread home do not.
+        assert_eq!(
+            codex_home_sessions(&overlay_live_panes(inventory, std::slice::from_ref(&event))),
+            HomeSessions::from([(
+                "/u/.codex-alt".into(),
+                vec!["alt-live".to_string(), "alt-2".to_string()]
+            )])
+        );
+        // A failed inventory read still names the pane this event does know.
+        assert_eq!(
+            codex_home_sessions(&overlay_live_panes(
+                Vec::new(),
+                std::slice::from_ref(&event)
+            )),
+            HomeSessions::from([("/u/.codex-alt".into(), vec!["alt-live".to_string()])])
+        );
+        // A pane the list has not caught up with is still requested.
+        assert_eq!(
+            codex_home_sessions(&overlay_live_panes(
+                vec![codex_test_pane("w1:p3", alt.clone(), Some("alt-2"))],
+                &[event],
+            )),
+            HomeSessions::from([(
+                "/u/.codex-alt".into(),
+                vec!["alt-2".to_string(), "alt-live".to_string()]
+            )])
         );
     }
 
