@@ -21,9 +21,9 @@ Herdr endpoint 侧栏宽度定长（已计入缩进和滚动条）。空字段�
 显示剩余或已用额度。Cache 与 TTL 默认关闭（需要时可在设置里打开）。共用同一份额度的
 标签页在同一个 Space 里都还在 Agent 列表里，只把重复的 5h/7d/30d 收到一行上：
 Grok、Devin、Cursor、Muse 按厂商；Codex 按进程的 `CODEX_HOME`（Linux；其他平台按厂商）；Claude 按会话所在
-`CLAUDE_CONFIG_DIR` 配置的账号；omp、Pi、Kilo、OpenCode 按会话实际计费的账号（omp 按
+`CLAUDE_CONFIG_DIR` 配置的账号；Agy 按 statusLine 给出的账号（没有该字段的旧版 Agy 每个标签页各占一行）；omp、Pi、Kilo、OpenCode 按会话实际计费的账号（omp 按
 credential pin，没有 pin 时按为该会话服务的 profile 与已存凭据）。无法确认计费方
-的标签页保留自己的额度行，Agy 标签页也一样。在 Herdr 自带的 agent 排序下，只有相邻的
+的标签页保留自己的额度行。在 Herdr 自带的 agent 排序下，只有相邻的
 标签页才会共用一行；`quota` 和 `tabs` 排序会把同一账号的标签页画在一起。宽栏下主行只留图标、厂商名和额度，子行无图标，
 只显示 model、topic、cx。Pane titles 默认开启时，topic 这一行是标签名，后面接 pane 会滚动的终端标题。Herdr 只在这个 Space 有多个标签、或这个标签被改过名时才填标签名，所以只剩自动编号 `1` 的 Space 这一行只有标题。设置里的 1 行空格仍隔开不同 agent；同一厂商的嵌套子行贴在一起。窄栏仍平铺。
 另一个 Space 里的同厂商仍有自己的额度行。关闭、移动或退出标签页后，剩下的标签页会立即重新分组。Agent

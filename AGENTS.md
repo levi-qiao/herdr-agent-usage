@@ -189,8 +189,15 @@ at all, so a failed key beside a working one is invisible and not counted.
   `.claude.json` of its own `CLAUDE_CONFIG_DIR` (else `~/.claude.json`). Only
   those fields are deserialized; the file also holds MCP `env` values.
   Sessions with one stamp are one account: they share a sidebar row and show
-  the newest reading among them. No stamp means no sharing. Agy has no stamp
-  and never shares a row.
+  the newest reading among them. No stamp means no sharing.
+- The Agy statusLine hook stamps `session_accounts` with
+  `sha256("agy\0" || lowercase email)` from the payload's own `email` field,
+  keyed like the rest of the Agy mailbox by `HERDR_PANE_ID`. The address is
+  never stored. Agy panes with one stamp share a row; a payload without
+  `email` (older Agy) gets no stamp and keeps its own row. Agy records no
+  per-window freshness, so a shared head shows its own latest reading: Agy's
+  three rows are different pools and must never be stitched together from
+  different sessions.
 - Sidebar row sharing goes through `herdr::QuotaGroups`, built from Herdr's
   inventory order. Under Herdr's own agent order only a run of adjacent panes
   is one group, and its first pane is the head. Do not derive group

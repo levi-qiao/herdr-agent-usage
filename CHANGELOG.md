@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Agy panes on one account share a row.** Antigravity's statusLine now
+  names the signed-in account (`email`); the hook stamps its digest (never the
+  address), and Agy panes with one stamp in a Space nest under one head like
+  Claude panes instead of repeating the same pools on every tab.
+
 ### Fixed
 
 - A Codex pane with no Herdr session id binds to its rollout again on Codex

@@ -2024,12 +2024,14 @@ pub(crate) fn panel_order() -> PanelOrder {
 /// pane with a session is grouped.
 pub(crate) struct PayerEvidence {
     claude: std::cell::OnceCell<Option<crate::model::ProviderSnapshot>>,
+    agy: std::cell::OnceCell<Option<crate::model::ProviderSnapshot>>,
 }
 
 impl PayerEvidence {
     pub(crate) fn from_cache() -> Self {
         Self {
             claude: std::cell::OnceCell::new(),
+            agy: std::cell::OnceCell::new(),
         }
     }
 
@@ -2037,23 +2039,43 @@ impl PayerEvidence {
     pub(crate) fn with_claude(snapshot: crate::model::ProviderSnapshot) -> Self {
         Self {
             claude: std::cell::OnceCell::from(Some(snapshot)),
+            agy: std::cell::OnceCell::from(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_agy(snapshot: crate::model::ProviderSnapshot) -> Self {
+        Self {
+            claude: std::cell::OnceCell::from(None),
+            agy: std::cell::OnceCell::from(Some(snapshot)),
         }
     }
 
     fn claude_account(&self, session_id: &str) -> Option<String> {
-        self.claude
-            .get_or_init(|| {
-                let target =
-                    crate::model::BillingTarget::original_four(crate::model::Provider::Claude);
-                crate::cache::CacheStore::from_env()
-                    .ok()?
-                    .load_target(&target)
-                    .ok()
-                    .flatten()
-            })
-            .as_ref()?
-            .account_for_session(session_id)
-            .map(str::to_string)
+        Self::account(&self.claude, crate::model::Provider::Claude, session_id)
+    }
+
+    /// Agy's mailbox is keyed by the Herdr pane id the hook ran in.
+    fn agy_account(&self, pane_id: &str) -> Option<String> {
+        Self::account(&self.agy, crate::model::Provider::Agy, pane_id)
+    }
+
+    fn account(
+        cell: &std::cell::OnceCell<Option<crate::model::ProviderSnapshot>>,
+        provider: crate::model::Provider,
+        session_id: &str,
+    ) -> Option<String> {
+        cell.get_or_init(|| {
+            let target = crate::model::BillingTarget::original_four(provider);
+            crate::cache::CacheStore::from_env()
+                .ok()?
+                .load_target(&target)
+                .ok()
+                .flatten()
+        })
+        .as_ref()?
+        .payer_for_session(session_id)
+        .map(str::to_string)
     }
 }
 
@@ -2077,8 +2099,9 @@ fn quota_scope(pane: &AgentPane, evidence: &PayerEvidence) -> Option<String> {
         },
         // Its statusLine names no account; the hook's stamp does.
         Harness::Claude => evidence.claude_account(pane.session.as_ref()?.id()?),
-        // Its statusLine names no account, and nothing stamps one.
-        Harness::Agy => None,
+        // The statusLine payload names the account (`email`); the hook
+        // stamps its digest under the pane id. No stamp, no sharing.
+        Harness::Agy => evidence.agy_account(&pane.pane_id),
         // Session-local only: one row per pane, no account to share.
         Harness::Mimo => None,
         Harness::Omp | Harness::Pi | Harness::Kilo | Harness::OpenCode => {
@@ -3368,6 +3391,30 @@ mod tests {
                 .insert(session.to_string(), account.to_string());
         }
         PayerEvidence::with_claude(snapshot)
+    }
+
+    /// Agy's mailbox is keyed by pane id; the hook stamps the payload's
+    /// account there. Only panes with one stamp share a row.
+    #[test]
+    fn agy_panes_nest_only_on_one_stamped_account() {
+        let mut snapshot =
+            crate::model::ProviderSnapshot::new(crate::model::Provider::Agy, vec![], 0)
+                .session_local();
+        for (pane, account) in [("w1:p1", "agy:a"), ("w1:p2", "agy:b"), ("w1:p3", "agy:a")] {
+            snapshot
+                .session_accounts
+                .insert(pane.to_string(), account.to_string());
+        }
+        let evidence = PayerEvidence::with_agy(snapshot);
+        let panes = vec![
+            grouped_pane("w1:p1", Harness::Agy, &[]),
+            grouped_pane("w1:p2", Harness::Agy, &[]),
+            grouped_pane("w1:p3", Harness::Agy, &[]),
+            grouped_pane("w1:p4", Harness::Agy, &[]),
+        ];
+        let nesting = vendor_nesting_with(&panes, &panes, &[], PanelOrder::Quota, &evidence);
+        assert_eq!(nesting.heads, BTreeSet::from(["w1:p1".to_string()]));
+        assert_eq!(nesting.children, BTreeSet::from(["w1:p3".to_string()]));
     }
 
     #[test]
