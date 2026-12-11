@@ -1326,19 +1326,6 @@ fn publish_pane_tokens_inner(
         // Every pane in a shared-account group is a separately steerable
         // seat: it keeps its own icon (and status colour) beside its own
         // `Provider/model`. Only the account quota rows live on the head.
-        if let Some(identity) = &pane_tokens.identity {
-            apply_identity(&mut desired, identity, row.shape.content_width);
-        } else if role != VendorRow::Flat {
-            // No fresh identity: rebuild the one-row name from the tokens
-            // this pane last published.
-            if role == VendorRow::Child {
-                desired.insert(
-                    "quota_provider".to_string(),
-                    pane.harness.display_name().to_string(),
-                );
-            }
-            apply_identity_from_tokens(&mut desired);
-        }
         if let Some(context) = &pane_tokens.context {
             apply_context(&mut desired, context, sequence / 1_000, row);
         }
@@ -1362,7 +1349,17 @@ fn publish_pane_tokens_inner(
                 }
             }
         }
-        strip_flat_gauge_model_if_unused(&mut desired, row, role);
+        let space_head = group_heads
+            .get(&pane.workspace_id)
+            .is_some_and(|head| head == &pane.pane_id);
+        apply_row_identity(
+            &mut desired,
+            pane_tokens.identity.as_ref(),
+            pane.harness,
+            row,
+            role,
+            space_head,
+        );
         apply_group_and_icon(&mut desired, pane, &group_heads, &workspace_labels);
         apply_pack_gap(
             &mut desired,
@@ -1371,22 +1368,6 @@ fn publish_pane_tokens_inner(
             &pane.pane_id,
             pack_gap_enabled(),
         );
-        // `$quota_provider_model` is bold, and it shares the icon's row.
-        // Herdr collapses an empty `$quota_group` and paints the next bold
-        // row as a Space. A non-head keeps `Provider/model` on `$quota_member`,
-        // the unbold cell of that same row, so the label stays beside the icon.
-        desired.remove(MEMBER_LABEL_TOKEN);
-        let space_head = group_heads
-            .get(&pane.workspace_id)
-            .is_some_and(|head| head == &pane.pane_id);
-        if !space_head {
-            let stacked = row.shape.layout == crate::cli::SidebarLayout::Stacked;
-            if stacked {
-                drop_bold_identity(&mut desired);
-            } else {
-                pack_member_label(&mut desired);
-            }
-        }
         if let Some(key) = nesting.stack.get(&pane.pane_id) {
             desired.insert(STACK_TOKEN.to_string(), key.clone());
         }
@@ -2486,13 +2467,77 @@ fn apply_identity(
     }
 }
 
+fn apply_row_identity(
+    tokens: &mut BTreeMap<String, String>,
+    identity: Option<&PaneIdentity>,
+    harness: Harness,
+    row: RowStyle,
+    role: VendorRow,
+    space_head: bool,
+) {
+    let stacked = row.shape.layout == crate::cli::SidebarLayout::Stacked;
+    if let Some(identity) = identity {
+        apply_identity(tokens, identity, row.shape.content_width);
+    } else if let Some(label) = published_model_row_label(tokens) {
+        tokens.insert("quota_provider_model".to_string(), label);
+    } else if identity_is_narrow(row.shape.content_width) {
+        // A narrow member label may be a model ID containing a slash.
+        if let Some(label) = tokens.get(MEMBER_LABEL_TOKEN).cloned() {
+            tokens.insert("quota_provider_model".to_string(), label.clone());
+            tokens.insert("quota_model".to_string(), label);
+        }
+    } else if role != VendorRow::Flat || tokens.contains_key(MEMBER_LABEL_TOKEN) {
+        let fallback_provider = (role == VendorRow::Child).then(|| harness.display_name());
+        apply_identity_from_tokens(tokens, fallback_provider);
+    }
+
+    strip_flat_gauge_model_if_unused(tokens, row, role);
+    tokens.remove(MEMBER_LABEL_TOKEN);
+    // A non-head keeps its label on an unbold cell so Herdr does not
+    // interpret the label as another Space header.
+    if !space_head {
+        if stacked {
+            drop_bold_identity(tokens);
+        } else {
+            pack_member_label(tokens);
+        }
+    }
+}
+
+/// Stacked members keep the complete label on the model row. When that is
+/// the pane's only identity token, reuse it verbatim across layout changes.
+fn published_model_row_label(tokens: &BTreeMap<String, String>) -> Option<String> {
+    if ["quota_provider", "quota_provider_model", MEMBER_LABEL_TOKEN]
+        .iter()
+        .any(|&name| tokens.get(name).is_some_and(|label| !label.is_empty()))
+    {
+        return None;
+    }
+
+    tokens
+        .get("quota_model")
+        .filter(|label| !label.is_empty() && !label.starts_with('\u{200b}'))
+        .cloned()
+}
+
 /// Rebuild `Provider/model` from previously published tokens, for a pane
 /// whose pass carries no fresh identity. An older build may have left the
 /// model indented on its own row; the indent is dropped with the row.
-fn apply_identity_from_tokens(tokens: &mut BTreeMap<String, String>) {
+fn apply_identity_from_tokens(
+    tokens: &mut BTreeMap<String, String>,
+    fallback_provider: Option<&str>,
+) {
+    // Packing a Space member clears the other identity tokens.
+    let member = tokens
+        .get(MEMBER_LABEL_TOKEN)
+        .filter(|label| !label.is_empty());
+    let member_provider = member.filter(|label| !label.contains('/'));
+
     let non_empty = |value: &str| (!value.is_empty()).then(|| value.to_string());
     let packed = tokens
         .get("quota_provider_model")
+        .filter(|label| !label.is_empty())
+        .or(member)
         .and_then(|label| label.split_once('/'))
         .map(|(provider, model)| (provider.to_string(), model.to_string()));
     let provider = tokens
@@ -2502,7 +2547,9 @@ fn apply_identity_from_tokens(tokens: &mut BTreeMap<String, String>) {
             packed
                 .as_ref()
                 .and_then(|(provider, _)| non_empty(provider))
-        });
+        })
+        .or_else(|| member_provider.cloned())
+        .or_else(|| fallback_provider.map(str::to_string));
     let model = tokens
         .get("quota_model")
         .map(|value| value.trim_start_matches(['\u{200b}', ' ']))
@@ -3874,7 +3921,7 @@ mod tests {
             "quota_provider_model".to_string(),
             "Codex/gpt-5.2".to_string(),
         )]);
-        apply_identity_from_tokens(&mut tokens);
+        apply_identity_from_tokens(&mut tokens, None);
         assert_eq!(
             tokens.get("quota_provider_model").map(String::as_str),
             Some("Codex/gpt-5.2")
@@ -3883,6 +3930,106 @@ mod tests {
             tokens.get("quota_provider").map(String::as_str),
             Some("Codex")
         );
+    }
+
+    #[test]
+    fn space_members_keep_their_published_label_on_republish() {
+        for (layout, width, role, token, label) in [
+            (
+                SidebarLayout::Gauges,
+                36,
+                VendorRow::Head,
+                MEMBER_LABEL_TOKEN,
+                "Codex/gpt-5.2",
+            ),
+            (
+                SidebarLayout::Gauges,
+                36,
+                VendorRow::Child,
+                MEMBER_LABEL_TOKEN,
+                "Codex/gpt-5.2",
+            ),
+            (
+                SidebarLayout::Packed,
+                36,
+                VendorRow::Flat,
+                MEMBER_LABEL_TOKEN,
+                "Codex",
+            ),
+            (
+                SidebarLayout::Gauges,
+                18,
+                VendorRow::Flat,
+                MEMBER_LABEL_TOKEN,
+                "vendor/model",
+            ),
+            (
+                SidebarLayout::Stacked,
+                36,
+                VendorRow::Child,
+                "quota_model",
+                "Grok/vendor/model",
+            ),
+        ] {
+            let row = RowStyle {
+                percent: PercentStyle::Remaining,
+                shape: SidebarShape::new(layout, width),
+                fields: FieldSet::all(),
+                pacing: Default::default(),
+            };
+            let published = BTreeMap::from([(token.to_string(), label.to_string())]);
+            let mut desired = published.clone();
+            for _ in 0..2 {
+                apply_row_identity(&mut desired, None, Harness::Pi, row, role, false);
+                assert!(
+                    metadata_matches(&published, &desired),
+                    "{layout:?} {role:?}: {desired:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stacked_member_keeps_its_label_when_the_layout_changes() {
+        let stacked = RowStyle {
+            percent: PercentStyle::Remaining,
+            shape: SidebarShape::new(SidebarLayout::Stacked, 36),
+            fields: FieldSet::all(),
+            pacing: Default::default(),
+        };
+        let identity = PaneIdentity {
+            provider: "Codex".to_string(),
+            model: "vendor/model".to_string(),
+        };
+        let mut tokens = BTreeMap::new();
+        apply_row_identity(
+            &mut tokens,
+            Some(&identity),
+            Harness::Pi,
+            stacked,
+            VendorRow::Child,
+            false,
+        );
+        assert_eq!(tokens["quota_model"], "Codex/vendor/model");
+
+        for (width, role) in [(36, VendorRow::Child), (18, VendorRow::Flat)] {
+            let mut tokens = tokens.clone();
+            let gauges = RowStyle {
+                shape: SidebarShape::new(SidebarLayout::Gauges, width),
+                ..stacked
+            };
+            apply_row_identity(&mut tokens, None, Harness::Pi, gauges, role, false);
+            assert_eq!(tokens[MEMBER_LABEL_TOKEN], "Codex/vendor/model");
+            apply_row_identity(
+                &mut tokens,
+                None,
+                Harness::Pi,
+                stacked,
+                VendorRow::Child,
+                false,
+            );
+            assert_eq!(tokens["quota_model"], "Codex/vendor/model");
+        }
     }
 
     #[test]
