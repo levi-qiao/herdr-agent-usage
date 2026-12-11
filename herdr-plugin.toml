@@ -2,7 +2,7 @@ id = "herdr-agent-usage"
 name = "Herdr Agent Usage"
 version = "1.7.0"
 min_herdr_version = "0.9.0"
-description = "Credential-scoped AI quota and context for Claude, Codex, Grok, Agy, OpenCode, Pi, omp, Devin, Muse, Cursor, Kilo, and MiMo."
+description = "Credential-scoped AI quota and context for Claude, Codex, Grok, Agy, OpenCode, Pi, omp, Devin, Muse, Cursor, Kilo, MiMo, and DeepSeek (dsh-TUI)."
 platforms = ["macos", "linux"]
 
 [[build]]
@@ -97,4 +97,4 @@ placement = "popup"
 # section opens below the fold.
 # Herdr clamps to the terminal, and the pane still scrolls when it has to.
 width = 78
-height = 39
+height = 40

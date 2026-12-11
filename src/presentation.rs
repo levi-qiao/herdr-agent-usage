@@ -295,6 +295,13 @@ impl MetadataTokens {
         let five_hour = window_in(windows, WindowKind::FiveHour);
         let weekly = window_in(windows, WindowKind::Weekly);
         let monthly = window_in(windows, WindowKind::Monthly);
+        // A prepaid balance has no limit, so it can only be printed, never
+        // drawn as a gauge or ranked: it takes the 30d slot only when there is
+        // no monthly window, and it never feeds `quota_headroom`.
+        let balance = snapshot
+            .balance
+            .as_ref()
+            .map(|balance| sidebar_balance(balance, shape));
         let five_hour_stale = five_hour
             .and_then(|_| stale_quota_age(snapshot, session_id, WindowKind::FiveHour, now_unix));
         let weekly_stale = weekly
@@ -350,14 +357,17 @@ impl MetadataTokens {
                         |age| stale_window(window, age),
                     )
                 })
+                .or_else(|| balance.as_ref().map(|(text, _)| text.clone()))
                 .unwrap_or_default(),
-            quota_month_severity: monthly.map(|window| {
-                if monthly_stale.is_some() {
-                    Severity::Unknown
-                } else {
-                    Severity::for_window(window, now_unix)
-                }
-            }),
+            quota_month_severity: monthly
+                .map(|window| {
+                    if monthly_stale.is_some() {
+                        Severity::Unknown
+                    } else {
+                        Severity::for_window(window, now_unix)
+                    }
+                })
+                .or_else(|| balance.as_ref().map(|(_, severity)| *severity)),
             quota_context: sidebar_context(context, style, shape),
             quota_context_severity: context.map(|context| context_severity(context, style)),
             quota_cache: sidebar_cache(context),
@@ -584,6 +594,18 @@ pub(crate) fn sidebar_context(
     let Some(context) = context else {
         return String::new();
     };
+    let row = sidebar_context_row(context, style, shape);
+    match context.session_tokens {
+        Some(tokens) => format!("{row} {}", compact_session_tokens(tokens)),
+        None => row,
+    }
+}
+
+fn sidebar_context_row(
+    context: &crate::model::ContextUsage,
+    style: PercentStyle,
+    shape: SidebarShape,
+) -> String {
     match gauge_cells(shape, GAUGE_CONTEXT_LABEL) {
         Some(cells) => {
             let percent = context_percent(context, style);
@@ -601,6 +623,83 @@ pub(crate) fn sidebar_context(
         // Historical layouts keep their consumption label.
         None => format!("context {}%", format_percent(context.used_percent)),
     }
+}
+
+/// Prepaid balance text for the 30d slot: `bal ¥73.57`, one amount per
+/// currency that holds money (`bal ¥73.57 $1.20`), or the first wallet when
+/// every wallet is empty. Danger when the provider says the account cannot
+/// make requests or no wallet holds money.
+pub(crate) fn sidebar_balance(
+    balance: &crate::model::AccountBalance,
+    shape: SidebarShape,
+) -> (String, Severity) {
+    let funded = balance
+        .wallets
+        .iter()
+        .filter(|wallet| wallet.total.parse::<f64>().is_ok_and(|amount| amount > 0.0))
+        .collect::<Vec<_>>();
+    let any_funded = !funded.is_empty();
+    let shown = if any_funded {
+        funded
+    } else {
+        balance.wallets.iter().take(1).collect()
+    };
+    let amounts = shown
+        .into_iter()
+        .map(|wallet| match currency_symbol(&wallet.currency) {
+            Some(symbol) => format!("{symbol}{}", wallet.total),
+            None => format!("{} {}", wallet.currency, wallet.total),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = match shape.layout {
+        SidebarLayout::Gauges => format!(
+            "{BALANCE_LABEL:<width$} {amounts}",
+            width = GAUGE_LABEL_WIDTH
+        ),
+        SidebarLayout::Packed | SidebarLayout::Stacked => format!("{BALANCE_LABEL} {amounts}"),
+    };
+    let severity = if balance.available && any_funded {
+        Severity::Normal
+    } else {
+        Severity::Danger
+    };
+    (text.trim_end().to_string(), severity)
+}
+
+const BALANCE_LABEL: &str = "bal";
+
+fn currency_symbol(currency: &str) -> Option<&'static str> {
+    match currency.trim().to_ascii_uppercase().as_str() {
+        "CNY" | "RMB" => Some("¥"),
+        "USD" => Some("$"),
+        _ => None,
+    }
+}
+
+/// Session token total in the compact form the sidebar uses: `Σ842`,
+/// `Σ12.3k`, `Σ4.56M`, `Σ1.20B`. Three significant digits; the unit steps up
+/// before rounding would print `1000k`.
+pub(crate) fn compact_session_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return format!("Σ{tokens}");
+    }
+    const UNITS: [(f64, &str); 3] = [(1e3, "k"), (1e6, "M"), (1e9, "B")];
+    let value = tokens as f64;
+    let (scale, unit) = UNITS
+        .iter()
+        .copied()
+        .find(|(scale, _)| value / scale < 999.5)
+        .unwrap_or(UNITS[2]);
+    let scaled = value / scale;
+    let decimals = if scaled < 9.995 {
+        2
+    } else if scaled < 99.95 {
+        1
+    } else {
+        0
+    };
+    format!("Σ{scaled:.decimals$}{unit}")
 }
 
 pub(crate) fn sidebar_cache(context: Option<&crate::model::ContextUsage>) -> String {
@@ -3059,5 +3158,100 @@ mod tests {
         assert_eq!(at(35.6).as_deref(), Some("⏱ 5h ="));
         assert_eq!(at(35.0).as_deref(), Some("⏱ 5h ="));
         assert_eq!(at(34.6).as_deref(), Some("⏱ 5h ↑5%"));
+    }
+
+    fn deepseek_balance(available: bool, wallets: &[(&str, &str)]) -> crate::model::AccountBalance {
+        crate::model::AccountBalance {
+            available,
+            wallets: wallets
+                .iter()
+                .map(|(currency, total)| crate::model::BalanceWallet {
+                    currency: currency.to_string(),
+                    total: total.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_balance_prints_in_the_month_slot_and_never_ranks() {
+        let mut snapshot = ProviderSnapshot::new(Provider::DeepSeek, vec![], 100);
+        snapshot.balance = Some(deepseek_balance(true, &[("USD", "0.00"), ("CNY", "73.57")]));
+        let gauges = SidebarShape::new(SidebarLayout::Gauges, 36);
+        let values = MetadataTokens::from_snapshot_for_session(
+            &snapshot,
+            100,
+            None,
+            PercentStyle::default(),
+            gauges,
+        );
+        assert_eq!(values.quota_month, "bal ¥73.57");
+        assert_eq!(values.quota_month_severity, Some(Severity::Normal));
+        assert_eq!(values.quota_headroom, None, "money is not headroom");
+        assert!(values.quota_5h.is_empty() && values.quota_week.is_empty());
+
+        snapshot.balance = Some(deepseek_balance(true, &[("CNY", "5.00"), ("USD", "1.20")]));
+        let values = MetadataTokens::from_snapshot(&snapshot, 100);
+        assert_eq!(values.quota_month, "bal ¥5.00 $1.20");
+    }
+
+    #[test]
+    fn an_empty_or_unavailable_balance_is_danger() {
+        let empty = deepseek_balance(true, &[("CNY", "0.00"), ("USD", "0.00")]);
+        let (text, severity) = sidebar_balance(&empty, SidebarShape::default());
+        assert_eq!((text.as_str(), severity), ("bal ¥0.00", Severity::Danger));
+        let other = deepseek_balance(true, &[("EUR", "2.50")]);
+        assert_eq!(
+            sidebar_balance(&other, SidebarShape::default()).0,
+            "bal EUR 2.50"
+        );
+        let blocked = deepseek_balance(false, &[("CNY", "3.00")]);
+        assert_eq!(
+            sidebar_balance(&blocked, SidebarShape::default()).1,
+            Severity::Danger
+        );
+    }
+
+    #[test]
+    fn a_monthly_window_keeps_the_slot_over_a_balance() {
+        let mut snapshot = ProviderSnapshot::new(
+            Provider::DeepSeek,
+            vec![UsageWindow::new(WindowKind::Monthly, 40.0, None).unwrap()],
+            100,
+        );
+        snapshot.balance = Some(deepseek_balance(true, &[("CNY", "1.00")]));
+        let values = MetadataTokens::from_snapshot(&snapshot, 100);
+        assert!(
+            !values.quota_month.starts_with("bal"),
+            "{}",
+            values.quota_month
+        );
+    }
+
+    #[test]
+    fn session_tokens_follow_the_context_reading() {
+        let context = crate::model::ContextUsage::new(21.0)
+            .unwrap()
+            .with_session_tokens(Some(12_345_678));
+        let row = sidebar_context(
+            Some(&context),
+            PercentStyle::Used,
+            SidebarShape::new(SidebarLayout::Gauges, 36),
+        );
+        assert!(row.starts_with("cx "), "{row}");
+        assert!(row.ends_with(" 21% Σ12.3M"), "{row}");
+        let none = crate::model::ContextUsage::new(21.0)
+            .unwrap()
+            .with_session_tokens(Some(0));
+        assert_eq!(none.session_tokens, None);
+        assert_eq!(compact_session_tokens(842), "Σ842");
+        assert_eq!(compact_session_tokens(19_771), "Σ19.8k");
+        assert_eq!(compact_session_tokens(4_560_000), "Σ4.56M");
+        assert_eq!(compact_session_tokens(179_256_049), "Σ179M");
+        assert_eq!(compact_session_tokens(1_200_000_000), "Σ1.20B");
+        // Rounding never prints four digits in a unit.
+        assert_eq!(compact_session_tokens(999_600), "Σ1.00M");
+        assert_eq!(compact_session_tokens(9_996), "Σ10.0k");
+        assert_eq!(compact_session_tokens(99_960), "Σ100k");
     }
 }

@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **DeepSeek Harness (dsh-TUI, `dst`).** A `dsh-tui` pane gets a
+  `DeepSeek/<model>` row with the session title as its topic, `cx` from the
+  newest request against the window DSH sent, the session's cache hit rate,
+  and the total tokens the session has billed (`cx … 21% Σ12.3M`). Herdr gets
+  no session id from dsh-TUI, so the pane's session comes from the TUI's own
+  `~/.dsh-tui/inject/servers.json` (pid → attached session) or the one root
+  `session.lock` its processes hold open. A pane on `deepseek-official` also
+  shows the account balance from DeepSeek's `/user/balance` endpoint in the
+  30d slot (`bal ¥73.57`). It never ranks a pane or fires a low-quota alert.
+  The browser account route, other backends, and any launch-environment,
+  project `.env`, or endpoint override show no balance rather than another
+  key's. Select it with `--agent deepseek` or in settings.
+
 ### Fixed
 
 - A Codex pane with no Herdr session id binds to its rollout again on Codex

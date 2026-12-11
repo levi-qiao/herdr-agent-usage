@@ -9,6 +9,7 @@ pub mod process;
 
 pub mod configure;
 pub mod dashboard;
+pub mod dsh;
 #[path = "herdr_wrapper.rs"]
 pub mod herdr;
 #[path = "herdr.rs"]

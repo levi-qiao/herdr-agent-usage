@@ -16,7 +16,7 @@
 #   ./install.sh --low-quota-alert 10
 #
 # --agent installs only the agents you name (all, claude, codex, grok, agy,
-# opencode, pi, omp, devin, muse, cursor, kilo, mimo). Anything you leave out gets no sidebar row, no
+# opencode, pi, omp, devin, muse, cursor, kilo, mimo, deepseek). Anything you leave out gets no sidebar row, no
 # statusLine entry and no hook file. The default is every supported agent.
 #
 # --sidebar-layout gauges (default) draws a meter beside each quota number.

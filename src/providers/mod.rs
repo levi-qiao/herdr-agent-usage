@@ -2,6 +2,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod cursor;
+pub mod deepseek;
 pub mod devin;
 pub mod grok;
 pub mod kilo;
@@ -50,6 +51,16 @@ pub(crate) mod test_support {
 
     pub(crate) fn env_guard() -> MutexGuard<'static, ()> {
         ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// Never let an auth or transport failure reach the cache as a quota value:
+/// the caller keeps the last good snapshot for the same account instead.
+pub(crate) fn http_error_status(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(401 | 403, _) => "HTTP 401/403 (invalid credentials)".to_string(),
+        ureq::Error::Status(code, _) => format!("HTTP {code}"),
+        ureq::Error::Transport(error) => error.to_string(),
     }
 }
 

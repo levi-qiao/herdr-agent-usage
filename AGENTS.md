@@ -54,7 +54,7 @@ Concretely, this means:
 |---|---|---|
 | `startup` | Herdr's `[[startup]]` hook | No |
 | `refresh` | manual action, `startup` | No |
-| `event` | `pane.agent_detected`, `pane.agent_status_changed` | Only the pane named in `HERDR_PLUGIN_EVENT_JSON`, and never a Pi, omp, Muse, or Cursor pane — their transcripts carry the evidence |
+| `event` | `pane.agent_detected`, `pane.agent_status_changed` | Only the pane named in `HERDR_PLUGIN_EVENT_JSON`, and never a Pi, omp, Muse, Cursor, MiMo, or DeepSeek pane — their transcripts carry the evidence |
 | `focus` | `pane.focused`, `workspace.focused`, `tab.focused` | No |
 | `watch` | detached from a working status event, or from a Claude/Agy statusLine tick when none is running | No (agent metadata only) |
 
@@ -395,6 +395,62 @@ shortcut — Kilo computes it as input+output on 7291 of 9475 step rows and as
 input+output+reasoning on the other 2185, so it means different things in
 different versions.
 
+## DeepSeek panes are matched through dsh-TUI's inject servers
+
+dsh-TUI (`dst`) reports itself to Herdr with `pane report-agent --agent
+dsh-tui --source custom:dsh-tui` and never a session id. `src/dsh.rs`
+recovers the pane's session from evidence the TUI writes itself:
+
+1. Its node processes have `comm` `dsh-tui` and inherit the pane's
+   `HERDR_PANE_ID`. From the environment read only that entry, plus the
+   *presence* (never the value) of `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL`.
+2. `~/.dsh-tui/inject/servers.json` maps each live TUI pid to its attached
+   `sessionId`. That is the attached session, not a guess. Two ids for one
+   pane are no answer.
+3. Fallback: the one root (`delegationDepth` 0) `session.lock` those pids
+   hold open. In-process subagents lock child sessions; they never name the
+   pane.
+
+Session paths follow DSH exactly: `$DSH_HOME/sessions/<project>/<encodeSegment(id)>/`
+(`[A-Za-z0-9._-]` kept, every other UTF-16 unit `~XXXX`). Ids are opaque —
+dsh-TUI writes UUIDs, other front ends `session-<uuid>`. The log's own
+header must name the requested id. Only the highest generation is read and
+only when it is v4 (`session.v4.jsonl.zstd`, or `.jsonl` uncompressed); a
+newer or mixed-encoding generation is refused, as DSH refuses it. The zstd
+log is concatenated frames; a torn final frame keeps every earlier row.
+
+From the log: model from the newest `model/selection` / `request/context` /
+assistant `source`; window from the newest `request/context` only while it
+names the current model; `cx` from the newest assistant `usage.totalTokens`,
+cleared by `compaction/end` or a model switch; topic `session/title`, else the
+last `user/message` with `source.kind == "user"`. `Σ` is the sum over every
+request's input + output + cache reads + cache writes. The whole log is read
+(the sum needs it); 7 MB of zstd parses in ~0.1 s, and logs over 256 MB are
+skipped.
+
+dsh-TUI reports `idle` a few milliseconds before DSH appends the final
+request. The `event` path waits, on file metadata only and for at most
+1.5 s, until the log has no open `turn/start`. Do not remove that wait: the
+watcher does not see a turn that starts and ends between its ticks, so the
+completion's tokens would stay stale until the next turn.
+
+The balance (`Provider::DeepSeek`, `CredentialScope::DSH_STORE`) is
+`GET https://api.deepseek.com/user/balance` with the API key DSH sends on
+`deepseek-official`: `refs.DEEPSEEK_API_KEY` in `$DSH_HOME/.credentials.yaml`
+(single-line scalars only; anything else is unreadable and never falls back),
+else `$DSH_HOME/.env`. DSH ranks the launch environment and the project
+`.env` above the home `.env`, and this plugin cannot read either value, so a
+pane whose process environment or session `cwd/.env` sets the key — or that
+moves the endpoint anywhere (`DEEPSEEK_BASE_URL`, profile `baseURL`) — shows
+no balance. `deepseek-account` (browser sign-in) is a platform web token;
+reading it would broaden the credential scope, so that route shows no
+balance. The snapshot is stamped `credential_id(key)`.
+
+A balance is money with no limit. It renders as text in the 30d slot only
+when no monthly window exists (`bal ¥73.57 $1.20`, danger when empty or
+`is_available` is false) and never feeds `quota_headroom`, ranking, or
+alerts. Do not invent a percentage from it.
+
 ## Herdr state this plugin owns outside a pane
 
 Two things reach past the pane metadata, and both are global to the Herdr
@@ -549,7 +605,7 @@ Wiring the new name is not enough. Also:
    `ProviderSelection`, the fetch path, and a cache identity. If Herdr has
    no integration for it, `integration_id` returns `None` (Agy, Muse).
 5. If its own transcript is the evidence, `event` must not read the pane
-   (Pi, omp, Muse, Cursor).
+   (Pi, omp, Muse, Cursor, MiMo, DeepSeek).
 6. Tests that name agents must walk `SUPPORTED`, not a copied list. A copied
    list is how Muse missed the watcher-alive check and the "installs
    everything" sidebar assertions.

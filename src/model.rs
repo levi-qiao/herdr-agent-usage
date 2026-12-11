@@ -39,6 +39,12 @@ pub enum Provider {
     /// Cursor Agent CLI's included monthly pool, read from DashboardService.
     /// A 1:1 harness→billing mapping refreshed through `--provider all`.
     Cursor,
+    /// DeepSeek platform account balance, read with the API key DeepSeek
+    /// Harness (dsh / dsh-TUI) uses for `deepseek-official`. Scoped like Kilo:
+    /// a DSH pane can run on another backend or on the browser account route,
+    /// so this is only ever fetched for a pane proven to spend that key. A
+    /// balance is money without a limit, so it carries no usage window.
+    DeepSeek,
 }
 
 /// Quota collector identity. The original four keep the historical
@@ -64,7 +70,7 @@ impl Provider {
     /// shows one only once it has something cached — a permanent
     /// "unavailable" row for a subscription the user does not have would be
     /// noise, not information.
-    pub const SCOPED: [Self; 2] = [Self::OpenCodeGo, Self::Kilo];
+    pub const SCOPED: [Self; 3] = [Self::OpenCodeGo, Self::Kilo, Self::DeepSeek];
 
     pub fn display_name(self) -> &'static str {
         match self {
@@ -78,6 +84,7 @@ impl Provider {
             Self::Devin => "Devin",
             Self::Muse => "Muse",
             Self::Cursor => "Cursor",
+            Self::DeepSeek => "DeepSeek",
         }
     }
 
@@ -96,6 +103,8 @@ impl Provider {
             Self::Devin => "devin-cli-billing",
             Self::Muse => "muse-code-subscription",
             Self::Cursor => "cursor-dashboard-usage",
+            // Scoped to DSH's credential store, for the same reason as Kilo.
+            Self::DeepSeek => "deepseek-balance.dsh-store",
         }
     }
 }
@@ -117,6 +126,9 @@ pub enum Harness {
     Cursor,
     Kilo,
     Mimo,
+    /// DeepSeek Harness driven through dsh-TUI (`dst`). The TUI reports itself
+    /// to Herdr as the custom agent `dsh-tui`.
+    DeepSeek,
 }
 
 impl Harness {
@@ -136,6 +148,7 @@ impl Harness {
             "cursor" | "cursor-agent" | "cursor-cli" => Some(Self::Cursor),
             "kilo" | "kilo-code" | "kilocode" => Some(Self::Kilo),
             "mimo" | "mimo-code" | "mimocode" => Some(Self::Mimo),
+            "dsh-tui" | "dst" | "dsh" | "deepseek" | "deepseek-harness" => Some(Self::DeepSeek),
             _ => None,
         }
     }
@@ -151,7 +164,9 @@ impl Harness {
             Self::Devin => Some(Provider::Devin),
             Self::Muse => Some(Provider::Muse),
             Self::Cursor => Some(Provider::Cursor),
-            Self::OpenCode | Self::Pi | Self::Omp | Self::Kilo | Self::Mimo => None,
+            Self::OpenCode | Self::Pi | Self::Omp | Self::Kilo | Self::Mimo | Self::DeepSeek => {
+                None
+            }
         }
     }
 
@@ -178,6 +193,7 @@ impl Harness {
             Self::Cursor => "Cursor",
             Self::Kilo => "Kilo",
             Self::Mimo => "MiMo",
+            Self::DeepSeek => "DeepSeek",
         }
     }
 }
@@ -216,6 +232,10 @@ impl CredentialScope {
     /// A Codex home other than the canonical one (a second login run with its
     /// own `CODEX_HOME`). Each home is hashed into its own target.
     pub const CODEX_HOME: Self = Self("codex-home");
+    /// DeepSeek Harness's own credential store (`$DSH_HOME/.credentials.yaml`
+    /// `refs`, then `$DSH_HOME/.env`). Keeps the balance reading off every
+    /// other collector's cache.
+    pub const DSH_STORE: Self = Self("dsh-store");
 
     pub fn as_str(self) -> &'static str {
         self.0
@@ -258,6 +278,16 @@ impl BillingTarget {
         Self {
             billing: Provider::Kilo,
             credential_scope: CredentialScope::KILO_STORE,
+            scope_hash: None,
+        }
+    }
+
+    /// A DSH pane on `deepseek-official`, billed to the API key in DSH's own
+    /// store.
+    pub fn deepseek_api() -> Self {
+        Self {
+            billing: Provider::DeepSeek,
+            credential_scope: CredentialScope::DSH_STORE,
             scope_hash: None,
         }
     }
@@ -534,6 +564,11 @@ pub struct ContextUsage {
     pub used_percent: f64,
     #[serde(default)]
     pub cache: Option<CacheUsage>,
+    /// Tokens the whole session has billed so far (fresh input, cache reads,
+    /// cache writes, and output, summed over every request). Only harnesses
+    /// whose own transcript records per-request usage set it (DeepSeek).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tokens: Option<u64>,
 }
 
 impl ContextUsage {
@@ -544,11 +579,17 @@ impl ContextUsage {
         Ok(Self {
             used_percent,
             cache: None,
+            session_tokens: None,
         })
     }
 
     pub fn with_cache(mut self, cache: Option<CacheUsage>) -> Self {
         self.cache = cache;
+        self
+    }
+
+    pub fn with_session_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.session_tokens = tokens.filter(|tokens| *tokens > 0);
         self
     }
 }
@@ -776,6 +817,25 @@ pub struct ProviderSnapshot {
     /// this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// Prepaid account balance (DeepSeek). Money with no limit attached, so it
+    /// is never turned into a window, a headroom, or an alert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<AccountBalance>,
+}
+
+/// A prepaid balance as the provider reports it: one entry per currency, the
+/// amount kept as the provider's decimal string so nothing is rounded twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountBalance {
+    /// The provider's own "can this account make requests" flag.
+    pub available: bool,
+    pub wallets: Vec<BalanceWallet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BalanceWallet {
+    pub currency: String,
+    pub total: String,
 }
 
 impl ProviderSnapshot {
@@ -797,6 +857,7 @@ impl ProviderSnapshot {
             session_quota_scopes: BTreeMap::new(),
             quota_scope_windows: BTreeMap::new(),
             account_id: None,
+            balance: None,
         }
     }
 
@@ -1155,7 +1216,8 @@ impl ProviderSnapshot {
             | Provider::Kilo
             | Provider::Omp
             | Provider::Devin
-            | Provider::Muse => {
+            | Provider::Muse
+            | Provider::DeepSeek => {
                 window_in(&live, WindowKind::FiveHour).or_else(|| long_window(&live))
             }
         };

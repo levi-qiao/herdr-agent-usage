@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
+use std::fs;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -106,10 +108,68 @@ fn terminate_and_reap(child: &Mutex<Option<Child>>) -> Result<Option<ExitStatus>
     child.wait().map(Some).context("reap previous statusLine")
 }
 
+/// One `/proc` entry found by [`processes_named`].
+pub struct ProcEntry {
+    pub pid: u32,
+    /// `/proc/<pid>`.
+    pub dir: PathBuf,
+    /// The raw, NUL-separated `environ`. Callers take named entries from it
+    /// (see [`pane_id_from_environ`]) and must not keep anything else.
+    pub environ: Vec<u8>,
+}
+
+/// Processes under `proc_root` whose `comm` starts with `prefix`.
+///
+/// `comm` is checked first, so no other process's environment is opened.
+/// Without `/proc` (macOS) this finds nothing.
+pub fn processes_named(proc_root: &Path, prefix: &str) -> Vec<ProcEntry> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(proc_root).into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let dir = entry.path();
+        let named =
+            fs::read_to_string(dir.join("comm")).is_ok_and(|comm| comm.trim().starts_with(prefix));
+        if !named {
+            continue;
+        }
+        let Ok(environ) = fs::read(dir.join("environ")) else {
+            continue;
+        };
+        found.push(ProcEntry { pid, dir, environ });
+    }
+    found
+}
+
+/// The pane a process was started in: its inherited `HERDR_PANE_ID`.
+pub fn pane_id_from_environ(environ: &[u8]) -> Option<&str> {
+    environ
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(b"HERDR_PANE_ID="))
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn only_the_pane_id_is_taken_from_an_environment() {
+        assert_eq!(
+            pane_id_from_environ(b"PATH=/bin\0HERDR_PANE_ID=w1:p2\0HOME=/h\0"),
+            Some("w1:p2")
+        );
+        assert_eq!(pane_id_from_environ(b"XHERDR_PANE_ID=w1:p2\0"), None);
+        assert_eq!(pane_id_from_environ(b"HERDR_PANE_ID= \0"), None);
+    }
 
     #[test]
     fn captures_a_completed_command() {

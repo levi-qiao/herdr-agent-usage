@@ -80,6 +80,21 @@ pub fn resolve_with_identity(pane: &AgentPane) -> ResolvedPane {
                 pane.session.as_ref().and_then(|session| session.path()),
             )
         }
+        Harness::DeepSeek => {
+            let paths = crate::dsh::DshPaths::from_env();
+            // Scanned even when Herdr names the session: the launch
+            // environment can move DSH off the stored key, and only the
+            // pane's processes show it.
+            let process = paths
+                .as_ref()
+                .map(|paths| crate::dsh::pane_process(paths, &pane.pane_id))
+                .unwrap_or_default();
+            return resolve_deepseek_with_identity(
+                pane.session.as_ref().and_then(|session| session.id()),
+                &process,
+                paths,
+            );
+        }
         Harness::Mimo => {
             return resolve_mimo_with_identity(
                 pane.session.as_ref().and_then(|session| session.id()),
@@ -319,6 +334,107 @@ fn resolve_mimo_with_identity(
             omp: None,
         },
     }
+}
+
+/// DeepSeek Harness panes resolve from their own session log.
+///
+/// Herdr gets no session id from dsh-TUI, so the pane's own TUI processes name
+/// the attached session (see [`crate::dsh`]). The balance applies only to a
+/// session on `deepseek-official` whose key is provably the stored one; any
+/// other route (the browser account, a pi-ai backend, a moved endpoint)
+/// publishes identity, topic, context, and tokens without a balance.
+fn resolve_deepseek_with_identity(
+    herdr_session: Option<&str>,
+    process: &crate::dsh::PaneProcess,
+    paths: Option<crate::dsh::DshPaths>,
+) -> ResolvedPane {
+    use crate::dsh::{SessionLookup, ACCOUNT_PROVIDER_ID, OFFICIAL_PROVIDER_ID};
+
+    let harness_only = || ResolvedPane {
+        identity: Some(PaneIdentity {
+            provider: Harness::DeepSeek.display_name().to_string(),
+            model: String::new(),
+        }),
+        ..indeterminate_pane()
+    };
+    let Some(paths) = paths else {
+        return harness_only();
+    };
+    let session = match crate::dsh::resolve_session(&paths, herdr_session, process) {
+        SessionLookup::Found(session) => session,
+        // A fresh TUI with no prompt yet has no session on disk: the harness
+        // is still true, the model is not known.
+        SessionLookup::Missing => return harness_only(),
+        // An unknown generation or a log being rewritten: keep what the pane
+        // already shows rather than blanking it.
+        SessionLookup::Unreadable => return indeterminate_pane(),
+    };
+    let provider = match session.provider_id.as_deref() {
+        None | Some(OFFICIAL_PROVIDER_ID | ACCOUNT_PROVIDER_ID) => None,
+        Some(value) => safe_identity_part(value),
+    }
+    .unwrap_or_else(|| Harness::DeepSeek.display_name().to_string());
+    let model = session
+        .model_id
+        .as_deref()
+        .and_then(safe_identity_part)
+        .unwrap_or_default();
+    // `crate::dsh` already strips control characters and caps the length.
+    let session_summary = session
+        .title
+        .as_ref()
+        .or(session.last_prompt.as_ref())
+        .cloned();
+    let resolution = if session.provider_id.as_deref() == Some(OFFICIAL_PROVIDER_ID)
+        && crate::dsh::official_key_in_use(
+            &paths,
+            session.cwd.as_deref(),
+            process.launch_env_overrides,
+        ) {
+        Resolution::Subscription(BillingTarget::deepseek_api())
+    } else {
+        Resolution::NoSubscription
+    };
+    ResolvedPane {
+        resolution,
+        identity: Some(PaneIdentity { provider, model }),
+        context: deepseek_context(&session),
+        session_summary,
+        omp: None,
+    }
+}
+
+/// Context from the newest request against the current model's window, with
+/// the session's cache hit rate and token sum riding along. No window, no
+/// reading: a sum without a context gauge has nowhere to render.
+fn deepseek_context(session: &crate::dsh::SessionEvidence) -> Option<ContextUsage> {
+    let used = session.context_tokens?;
+    let window = session.context_window.filter(|window| *window > 0)?;
+    let percent = (used as f64 / window as f64 * 100.0).clamp(0.0, 100.0);
+    let totals = session.totals;
+    let cache = session
+        .last_request
+        .and_then(|last| {
+            crate::model::CacheUsage::from_token_counts(
+                last.input,
+                last.cache_read,
+                last.cache_write,
+            )
+        })
+        .map(|cache| {
+            let session_totals = crate::model::CacheTotals::from_token_counts(
+                totals.input,
+                totals.cache_read,
+                totals.cache_write,
+            );
+            let id = session.session_id.clone().unwrap_or_default();
+            cache.with_session_totals(session_totals, id, 0)
+        });
+    ContextUsage::new(percent).ok().map(|context| {
+        context
+            .with_cache(cache)
+            .with_session_tokens(Some(totals.all()))
+    })
 }
 
 /// Topic text: control characters become spaces so a title cannot smuggle
@@ -1387,5 +1503,121 @@ mod tests {
         assert_eq!(identity.model, "");
         assert!(resolved.context.is_none());
         assert!(resolved.session_summary.is_none());
+    }
+
+    use crate::dsh::PaneProcess;
+
+    fn deepseek_store(provider: &str) -> (tempfile::TempDir, crate::dsh::DshPaths, String) {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("dsh");
+        let id = "271e52ae-85b6-4965-a081-357c945d9ac4".to_string();
+        let session = home.join("sessions/--work--").join(&id);
+        fs::create_dir_all(&session).unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let rows = [
+            format!(
+                r#"{{"type":"session","version":4,"id":"{id}","createdAt":1,"cwd":"{}","isSeeded":false,"delegationDepth":0}}"#,
+                project.display()
+            ),
+            format!(
+                r#"{{"type":"request/context","seq":1,"time":1,"data":{{"provider":"{provider}","model":"deepseek-flash","contextWindow":1000000}}}}"#
+            ),
+            format!(
+                r#"{{"type":"assistant/message","seq":2,"time":2,"data":{{"message":{{"source":{{"provider":"{provider}","model":"deepseek-flash"}}}},"usage":{{"inputTokens":1000,"outputTokens":500,"cacheReadTokens":98500,"cacheWriteTokens":0,"totalTokens":100000}}}}}}"#
+            ),
+            r#"{"type":"session/title","seq":3,"time":3,"data":{"title":"Ship it"}}"#.to_string(),
+        ];
+        fs::write(session.join("session.v4.jsonl"), rows.join("\n") + "\n").unwrap();
+        fs::write(home.join(".env"), "DEEPSEEK_API_KEY=sk-test\n").unwrap();
+        let paths = crate::dsh::DshPaths::at(home, dir.path().join("tui"));
+        (dir, paths, id)
+    }
+
+    #[test]
+    fn deepseek_official_session_bills_the_stored_key() {
+        let (_dir, paths, id) = deepseek_store("deepseek-official");
+        let resolved =
+            resolve_deepseek_with_identity(Some(&id), &PaneProcess::default(), Some(paths));
+        assert_eq!(
+            resolved.resolution,
+            Resolution::Subscription(BillingTarget::deepseek_api())
+        );
+        let identity = resolved.identity.unwrap();
+        assert_eq!(
+            (identity.provider.as_str(), identity.model.as_str()),
+            ("DeepSeek", "deepseek-flash")
+        );
+        assert_eq!(resolved.session_summary.as_deref(), Some("Ship it"));
+        let context = resolved.context.unwrap();
+        assert!((context.used_percent - 10.0).abs() < 1e-9);
+        assert_eq!(context.session_tokens, Some(100_000));
+        let cache = context.cache.unwrap();
+        assert!(
+            (cache.session_totals.unwrap().hit_percent - 98_500.0 / 99_500.0 * 100.0).abs() < 1e-9
+        );
+    }
+
+    #[test]
+    fn deepseek_launch_env_override_withholds_the_balance_even_with_a_herdr_session() {
+        let (_dir, paths, id) = deepseek_store("deepseek-official");
+        let process = PaneProcess {
+            launch_env_overrides: true,
+            ..PaneProcess::default()
+        };
+        let resolved = resolve_deepseek_with_identity(Some(&id), &process, Some(paths));
+        assert_eq!(resolved.resolution, Resolution::NoSubscription);
+        assert!(resolved.context.is_some(), "session fields still publish");
+    }
+
+    #[test]
+    fn deepseek_session_proven_by_the_pane_process_resolves() {
+        let (_dir, paths, id) = deepseek_store("deepseek-official");
+        let process = PaneProcess {
+            session_id: Some(id),
+            ..PaneProcess::default()
+        };
+        let resolved = resolve_deepseek_with_identity(None, &process, Some(paths));
+        assert_eq!(
+            resolved.resolution,
+            Resolution::Subscription(BillingTarget::deepseek_api())
+        );
+        assert_eq!(resolved.session_summary.as_deref(), Some("Ship it"));
+    }
+
+    #[test]
+    fn deepseek_account_route_shows_no_balance() {
+        let (_dir, paths, id) = deepseek_store("deepseek-account");
+        let resolved =
+            resolve_deepseek_with_identity(Some(&id), &PaneProcess::default(), Some(paths));
+        assert_eq!(resolved.resolution, Resolution::NoSubscription);
+        assert_eq!(resolved.identity.unwrap().provider, "DeepSeek");
+        assert!(resolved.context.is_some());
+    }
+
+    #[test]
+    fn deepseek_on_another_backend_names_that_backend() {
+        let (_dir, paths, id) = deepseek_store("openai-codex");
+        let resolved =
+            resolve_deepseek_with_identity(Some(&id), &PaneProcess::default(), Some(paths));
+        assert_eq!(resolved.resolution, Resolution::NoSubscription);
+        assert_eq!(resolved.identity.unwrap().provider, "openai-codex");
+    }
+
+    #[test]
+    fn deepseek_without_a_session_keeps_the_harness_name_only() {
+        let (_dir, paths, _id) = deepseek_store("deepseek-official");
+        let resolved = resolve_deepseek_with_identity(
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+            &PaneProcess::default(),
+            Some(paths),
+        );
+        assert_eq!(resolved.resolution, Resolution::Indeterminate);
+        let identity = resolved.identity.unwrap();
+        assert_eq!(
+            (identity.provider.as_str(), identity.model.as_str()),
+            ("DeepSeek", "")
+        );
+        assert!(resolved.context.is_none());
     }
 }
