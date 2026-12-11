@@ -20,6 +20,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The browser account route, other backends, and any launch-environment,
   project `.env`, or endpoint override show no balance rather than another
   key's. Select it with `--agent deepseek` or in settings.
+- **Agy panes on one account share a row.** Antigravity's statusLine now
+  names the signed-in account (`email`); the hook stamps its digest (never the
+  address), and Agy panes with one stamp in a Space nest under one head like
+  Claude panes instead of repeating the same pools on every tab.
 
 ### Fixed
 

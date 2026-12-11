@@ -921,8 +921,25 @@ impl ProviderSnapshot {
     }
 
     /// The Claude account digest a session's statusLine hook recorded.
+    ///
+    /// Claude only: a session with one answers its 5h/7d/30d from the newest
+    /// reading on that account (`windows_for_session`). Agy must not take
+    /// that path. Its pools are several windows of one kind and record no
+    /// per-window freshness, so the projection would drop pools and stitch
+    /// rows from different sessions.
     pub fn account_for_session(&self, session_id: &str) -> Option<&str> {
-        if self.provider != Provider::Claude || !self.session_quota_only {
+        if self.provider != Provider::Claude {
+            return None;
+        }
+        self.payer_for_session(session_id)
+    }
+
+    /// The account digest a session's statusLine hook recorded, for sidebar
+    /// row sharing only (Claude from `.claude.json`, Agy from the payload's
+    /// `email`). Panes with one digest nest under one head; each keeps its
+    /// own windows.
+    pub fn payer_for_session(&self, session_id: &str) -> Option<&str> {
+        if !matches!(self.provider, Provider::Claude | Provider::Agy) || !self.session_quota_only {
             return None;
         }
         self.session_accounts.get(session_id).map(String::as_str)
@@ -2025,6 +2042,37 @@ mod tests {
                 .used_percent,
             90.0
         );
+    }
+
+    /// A shared Agy stamp only nests rows. Each pane keeps every pool of its
+    /// own session: the Claude newest-reading projection keeps one window per
+    /// kind and would drop the other pools or borrow a sibling's.
+    #[test]
+    fn a_shared_agy_account_keeps_each_sessions_own_pools() {
+        let mut snapshot = ProviderSnapshot::new(Provider::Agy, vec![], 1).session_local();
+        let own = vec![
+            quota_window(WindowKind::FiveHour, 0.10, 10_000),
+            quota_window(WindowKind::FiveHour, 0.20, 10_000),
+            quota_window(WindowKind::FiveHour, 0.30, 10_000),
+        ];
+        let sibling = vec![
+            quota_window(WindowKind::FiveHour, 0.90, 10_000),
+            quota_window(WindowKind::Weekly, 0.80, 10_000),
+        ];
+        snapshot
+            .session_windows
+            .insert("w1:p1".to_string(), own.clone());
+        snapshot
+            .session_windows
+            .insert("w1:p2".to_string(), sibling);
+        for pane in ["w1:p1", "w1:p2"] {
+            snapshot
+                .session_accounts
+                .insert(pane.to_string(), "agy:a".to_string());
+        }
+        assert_eq!(snapshot.payer_for_session("w1:p1"), Some("agy:a"));
+        assert_eq!(snapshot.account_for_session("w1:p1"), None);
+        assert_eq!(snapshot.windows_for_session(Some("w1:p1")).as_ref(), own);
     }
 
     #[test]

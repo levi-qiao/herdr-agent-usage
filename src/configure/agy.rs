@@ -1,7 +1,7 @@
 use super::statusline::{settings_path, Adapter};
 use crate::cache::CacheStore;
 use crate::model::Provider;
-use crate::providers::agy::parse_statusline;
+use crate::providers::agy::{account_digest, parse_statusline};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -65,16 +65,36 @@ fn observation_for_cache(value: &Value, pane_id: Option<&str>) -> Value {
     observation
 }
 
+/// Record the account this payload names under the mailbox key the snapshot
+/// is stored by (the Herdr pane id), so panes on one account share a row.
+fn stamp_session_account(
+    snapshot: &mut crate::model::ProviderSnapshot,
+    value: &Value,
+    observation: &Value,
+) {
+    let Some(session_id) =
+        crate::cache::statusline_session_id(observation).filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    if let Some(account) = account_digest(value) {
+        snapshot
+            .session_accounts
+            .insert(session_id.to_string(), account);
+    }
+}
+
 /// Consume one Agy statusLine payload, cache quota silently, then preserve a
 /// user-owned statusLine command when one existed before installation.
 pub fn run_statusline_hook() -> Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
     if let Ok(value) = serde_json::from_slice::<Value>(&input) {
-        if let Ok(snapshot) = parse_statusline(&value, CacheStore::now_unix()) {
+        if let Ok(mut snapshot) = parse_statusline(&value, CacheStore::now_unix()) {
             if let Ok(cache) = CacheStore::from_env() {
                 let pane_id = std::env::var("HERDR_PANE_ID").ok();
                 let observation = observation_for_cache(&value, pane_id.as_deref());
+                stamp_session_account(&mut snapshot, &value, &observation);
                 if cache
                     .save_statusline_observation(Provider::Agy, snapshot, &observation)
                     .is_ok()

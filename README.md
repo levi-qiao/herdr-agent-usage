@@ -29,10 +29,11 @@ draw on the same quota keep every tab visible in the Agent panel; duplicate
 5h/7d/30d rows collapse to one pane per Space. Grok, Devin, Cursor, and Muse
 share by vendor; Codex by the `CODEX_HOME` its process runs with (Linux;
 elsewhere by vendor); Claude by the account of the session's
-`CLAUDE_CONFIG_DIR` profile; omp, Pi, Kilo, and OpenCode by the account their
-session bills (omp by its credential pin, else by the profile and stored
-credential that served the session). A tab whose payer cannot be proven keeps
-its own row, and so does every Agy tab. Under Herdr's own agent order only
+`CLAUDE_CONFIG_DIR` profile; Agy by the account its statusLine names (older
+Agy without that field keeps one row per tab); omp, Pi, Kilo, and OpenCode by
+the account their session bills (omp by its credential pin, else by the
+profile and stored credential that served the session). A tab whose payer
+cannot be proven keeps its own row. Under Herdr's own agent order only
 adjacent tabs share a row; the `quota` and `tabs` orders draw every tab of one
 account together. On a
 wide sidebar, the vendor icon and name sit above that pane's quota, and extra

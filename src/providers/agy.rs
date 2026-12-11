@@ -327,6 +327,25 @@ fn parse_remaining(value: &Value) -> Option<f64> {
     raw.is_finite().then(|| (raw / per_unit).clamp(0.0, 1.0))
 }
 
+/// The signed-in account a statusLine payload names, as an opaque digest.
+///
+/// Antigravity's payload carries the account `email` beside `plan_tier` and
+/// the quota pools. Panes whose payloads name the same account spend the same
+/// pools, so they may share one sidebar row. The address itself is never
+/// stored: only `sha256("agy\0" || lowercase email)`. A payload without the
+/// field (older Agy) proves nothing and gets no stamp.
+pub fn account_digest(value: &Value) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let email = value.get("email")?.as_str()?.trim();
+    if email.is_empty() || email.len() > 320 || !email.contains('@') {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"agy\0");
+    hasher.update(email.to_ascii_lowercase().as_bytes());
+    Some(format!("agy:{:x}", hasher.finalize()))
+}
+
 pub fn run_statusline(input: &[u8]) -> std::result::Result<ProviderSnapshot, ProviderError> {
     let value: Value = serde_json::from_slice(input).map_err(|_| {
         ProviderError::UnsupportedResponse("statusLine input is not JSON".to_string())
@@ -475,6 +494,23 @@ fn read_capped(path: &Path, cap: u64) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_account_digest_names_the_account_without_storing_it() {
+        let a = account_digest(&json!({"email": "Roman@Example.com"})).unwrap();
+        assert_eq!(
+            Some(a.clone()),
+            account_digest(&json!({"email": " roman@example.com "}))
+        );
+        assert!(a.starts_with("agy:") && !a.contains("example"));
+        assert_ne!(
+            Some(a),
+            account_digest(&json!({"email": "other@example.com"}))
+        );
+        assert_eq!(account_digest(&json!({})), None);
+        assert_eq!(account_digest(&json!({"email": ""})), None);
+        assert_eq!(account_digest(&json!({"email": "not-an-address"})), None);
+    }
 
     #[test]
     fn parses_both_pools_without_asking_which_model_is_active() {
