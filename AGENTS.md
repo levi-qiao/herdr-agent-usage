@@ -195,26 +195,27 @@ at all, so a failed key beside a working one is invisible and not counted.
   keyed like the rest of the Agy mailbox by `HERDR_PANE_ID`. The address is
   never stored. Agy panes with one stamp share a row; a payload without
   `email` (older Agy) gets no stamp and keeps its own row. Agy records no
-  per-window freshness, so a shared head shows its own latest reading: Agy's
-  three rows are different pools and must never be stitched together from
-  different sessions.
+  per-window freshness, so a shared head shows its own latest reading. The
+  rows are different pools and must never be stitched together from
+  different sessions. A different digest is a different login and keeps its
+  own rows.
 - Sidebar row sharing goes through `herdr::QuotaGroups`, built from Herdr's
   inventory order. Under Herdr's own agent order only a run of adjacent panes
   is one group, and its first pane is the head. Do not derive group
   membership from `nest_group_key` alone. Under either plugin view
   (`quota`, `tabs`) every same-payer pane in a Space is one group; the tabs
   view heads it with the first pane in inventory order.
-- Agy publishes the account's pools, not the active model's pool. The
-  sidebar has three rows, filled in order Gemini, Argon, Claude (the `3p-*`
-  pool, shared with GPT). Each pool contributes its tighter bucket first.
-  A spare row shows a weekly bucket that pass left out, so Claude's week is
-  not dropped while Gemini still has a second period. A Carbon session whose
-  Claude 5h is the tighter Claude bucket reads `g7d`, `c5h`, and `c7d`. When
-  both weeks are the looser bucket, the spare stays with the tighter week
-  (`g5h`, `cla`, `g7d`). Pro therefore reads `gem`, `arn`, `cla`. Do not hide
-  a pool because the model name did not
+- Agy publishes the account's pools, not the active model's pool. Every
+  bucket the statusLine sent is a row, in order Gemini 5h, Gemini 7d, Argon,
+  Claude 5h, Claude 7d (the `3p-*` pool, shared with GPT). A pool with one
+  row is `gem` / `arn` / `cla`. A pool with both periods is `g5h` / `g7d` or
+  `c5h` / `c7d`. The first three rows use the shared slots. The fourth and
+  fifth use the Agy pool rows, which stay empty for every other provider so
+  those rows collapse. Do not hide a pool because the model name did not
   match it, and do not invent a Carbon-specific bucket the statusLine did
-  not send.
+  not send. Headroom and alerts use the tightest of the rows actually shown.
+  A stored `resets_at` of 0 is not a reset: a full bucket with no clock stays
+  visible and is not labelled `due`. Each pane renders its own session's buckets.
 - Agy's topic is the conversation title in
   `~/.gemini/antigravity-cli/annotations/<conversation>.pbtxt` (`title`),
   not the last `>` prompt and not the OSC title `agy`. Read that title from

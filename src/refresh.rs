@@ -1971,10 +1971,10 @@ fn load_statusline_snapshot(cache: &CacheStore, provider: Provider) -> Result<Fe
             _ => snapshot,
         };
     } else if provider == Provider::Agy {
-        // The stored rows are the previous parser's choice of three slots.
-        // The mailbox still has the raw pools, so a spare-slot change applies
-        // to this session on the next read. Another session keeps the rows
-        // its own statusLine stored.
+        // The stored rows may be an older parser's three-slot choice. The
+        // mailbox still has this session's raw pools, so every bucket is
+        // restored on the next read. Another session keeps the rows its own
+        // statusLine stored.
         if let Ok(parsed) =
             crate::providers::agy::parse_statusline(&value, snapshot.fetched_at_unix)
         {
@@ -4057,13 +4057,13 @@ mod tests {
             .iter()
             .map(UsageWindow::display_label)
             .collect();
-        assert_eq!(labels, ["g7d", "c5h", "c7d"]);
+        assert_eq!(labels, ["g5h", "g7d", "c5h", "c7d"]);
         let own = fetched.snapshot.session_windows.get("w1:p1").unwrap();
         assert_eq!(
             own.iter()
                 .map(UsageWindow::display_label)
                 .collect::<Vec<_>>(),
-            ["g7d", "c5h", "c7d"]
+            ["g5h", "g7d", "c5h", "c7d"]
         );
         assert_eq!(
             fetched.snapshot.session_windows.get("w1:p2").unwrap()[0].display_label(),

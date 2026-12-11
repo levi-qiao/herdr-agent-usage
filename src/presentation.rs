@@ -148,6 +148,12 @@ pub struct MetadataTokens {
     pub quota_week_severity: Option<Severity>,
     pub quota_month: String,
     pub quota_month_severity: Option<Severity>,
+    /// Fourth and fifth Agy buckets. Empty for every other provider, so those
+    /// sidebar rows collapse.
+    pub quota_pool: String,
+    pub quota_pool_severity: Option<Severity>,
+    pub quota_pool_b: String,
+    pub quota_pool_b_severity: Option<Severity>,
     pub quota_context: String,
     /// Read from context *left*, on the same bands as the window severities,
     /// whichever side of the ledger the row prints. Only `gauges` renders it.
@@ -292,9 +298,29 @@ impl MetadataTokens {
             provider_model_label(&quota_provider, &quota_model, shape.content_width);
         let narrow_identity =
             shape.content_width > 0 && shape.content_width < NARROW_IDENTITY_CONTENT_WIDTH;
-        let five_hour = window_in(windows, WindowKind::FiveHour);
-        let weekly = window_in(windows, WindowKind::Weekly);
-        let monthly = window_in(windows, WindowKind::Monthly);
+        // Agy parser output is already in sidebar order and carries a pool
+        // label. A list that only has kinds, including every other provider,
+        // still picks 5h/7d/30d by kind. Indexing matters: two Agy weeklies
+        // share a kind, and `window_in` would keep only the first.
+        let agy_pools = snapshot.provider == Provider::Agy
+            && windows.iter().any(|window| window.source_label.is_some());
+        let five_hour = if agy_pools {
+            windows.first()
+        } else {
+            window_in(windows, WindowKind::FiveHour)
+        };
+        let weekly = if agy_pools {
+            windows.get(1)
+        } else {
+            window_in(windows, WindowKind::Weekly)
+        };
+        let monthly = if agy_pools {
+            windows.get(2)
+        } else {
+            window_in(windows, WindowKind::Monthly)
+        };
+        let pool = agy_pools.then(|| windows.get(3)).flatten();
+        let pool_b = agy_pools.then(|| windows.get(4)).flatten();
         // A prepaid balance has no limit, so it can only be printed, never
         // drawn as a gauge or ranked: it takes the 30d slot only when there is
         // no monthly window, and it never feeds `quota_headroom`.
@@ -368,6 +394,18 @@ impl MetadataTokens {
                     }
                 })
                 .or_else(|| balance.as_ref().map(|(_, severity)| *severity)),
+            quota_pool: pool
+                .map(|window| {
+                    sidebar_window_parts(window, now_unix, style, shape, pacing).rendered()
+                })
+                .unwrap_or_default(),
+            quota_pool_severity: pool.map(|window| Severity::for_window(window, now_unix)),
+            quota_pool_b: pool_b
+                .map(|window| {
+                    sidebar_window_parts(window, now_unix, style, shape, pacing).rendered()
+                })
+                .unwrap_or_default(),
+            quota_pool_b_severity: pool_b.map(|window| Severity::for_window(window, now_unix)),
             quota_context: sidebar_context(context, style, shape),
             quota_context_severity: context.map(|context| context_severity(context, style)),
             quota_cache: sidebar_cache(context),
@@ -380,6 +418,13 @@ impl MetadataTokens {
             // genuinely fresh observation can re-arm it.
             quota_headroom: if has_stale_quota {
                 None
+            } else if agy_pools {
+                // Every bucket on screen counts, including the pool rows past
+                // the three shared slots. The tightest of those is the sort.
+                windows
+                    .iter()
+                    .map(|window| window.remaining_percent.clamp(0.0, 100.0).floor() as u8)
+                    .min()
             } else {
                 headroom(windows, fields)
             },
@@ -413,6 +458,10 @@ impl MetadataTokens {
             quota_week_severity: None,
             quota_month: String::new(),
             quota_month_severity: None,
+            quota_pool: String::new(),
+            quota_pool_severity: None,
+            quota_pool_b: String::new(),
+            quota_pool_b_severity: None,
             quota_context: String::new(),
             quota_context_severity: None,
             quota_cache: String::new(),
@@ -907,6 +956,11 @@ fn leading_eta_unit(eta: &str) -> Option<&str> {
 }
 
 pub(crate) fn format_reset_eta(reset_at: ResetAt, now_unix: u64) -> String {
+    // Unix 0 is a missing clock. Agy stores `1970-01-01T00:00:00Z` when a
+    // bucket has no reset, and that is not a window that has come due.
+    if reset_at.unix_seconds() == 0 {
+        return String::new();
+    }
     let seconds = reset_at.unix_seconds().saturating_sub(now_unix);
     if seconds == 0 {
         return "due".to_string();
@@ -1519,6 +1573,7 @@ mod tests {
             "2d3h"
         );
         assert_eq!(format_reset_eta(ResetAt::from_unix_seconds(99), 100), "due");
+        assert_eq!(format_reset_eta(ResetAt::from_unix_seconds(0), 100), "");
         assert_eq!(format_ttl(0), "0m");
         assert_eq!(format_ttl(3_600), "1h");
     }
@@ -2132,6 +2187,39 @@ mod tests {
         assert_eq!(values.quota_provider_model, "Agy/Gemini 3.8 Flash (High)");
         assert_eq!(values.quota_context, "context 3%");
         assert_eq!(values.quota_cache, "");
+    }
+
+    /// Two weeklies share a kind. Indexing the labeled list is what keeps the
+    /// fourth bucket, and a stored reset of 0 is still that bucket.
+    #[test]
+    fn agy_labeled_buckets_keep_later_rows_when_a_reset_is_zero() {
+        let labeled = |label: &str, kind: WindowKind, used: f64, reset: u64| {
+            UsageWindow::new(kind, used, Some(ResetAt::from_unix_seconds(reset)))
+                .unwrap()
+                .with_source_window(label, None)
+        };
+        let snapshot = ProviderSnapshot::new(
+            Provider::Agy,
+            vec![
+                labeled("g5h", WindowKind::FiveHour, 10.0, 0),
+                labeled("g7d", WindowKind::Weekly, 20.0, 500_000),
+                labeled("c5h", WindowKind::FiveHour, 30.0, 0),
+                labeled("c7d", WindowKind::Weekly, 40.0, 500_000),
+            ],
+            0,
+        );
+        let values = MetadataTokens::from_snapshot(&snapshot, 1_000);
+        assert!(values.quota_5h.contains("g5h"), "{}", values.quota_5h);
+        assert!(!values.quota_5h.contains("due"), "{}", values.quota_5h);
+        assert!(values.quota_week.contains("g7d"), "{}", values.quota_week);
+        assert!(values.quota_month.contains("c5h"), "{}", values.quota_month);
+        assert!(
+            !values.quota_month.contains("due"),
+            "{}",
+            values.quota_month
+        );
+        assert!(values.quota_pool.contains("c7d"), "{}", values.quota_pool);
+        assert!(values.quota_pool_b.is_empty(), "{}", values.quota_pool_b);
     }
 
     #[test]

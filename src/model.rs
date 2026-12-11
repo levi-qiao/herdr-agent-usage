@@ -554,8 +554,13 @@ impl UsageWindow {
     /// A known `resets_at` in the past or present is expired. Missing reset
     /// times cannot be proven stale, so they stay visible.
     pub fn is_current(&self, now_unix: u64) -> bool {
-        self.resets_at
-            .is_none_or(|reset| reset.unix_seconds() > now_unix)
+        match self.resets_at {
+            // Unix 0 is not a clock. A stored Agy bucket whose payload had no
+            // `reset_time` was written as 0, and treating that as expired hid
+            // a full pool on every pane except the one that had just reported.
+            None | Some(ResetAt(0)) => true,
+            Some(reset) => reset.unix_seconds() > now_unix,
+        }
     }
 }
 
@@ -1064,8 +1069,9 @@ impl ProviderSnapshot {
     ///
     /// Context and model are session-local. Grok, Codex, and Devin have
     /// provider-level quota windows. Claude and Agy statusLine windows stay
-    /// keyed by conversation: Agy's quota belongs to the account, but the
-    /// active conversation's model selects the gemini or 3p pool.
+    /// keyed by conversation. Agy's buckets belong to the login the pane
+    /// stamped, and that pane shows its own reading rather than another
+    /// login's.
     ///
     /// Lookup order:
     /// 1. Agy with no Herdr session id → latest top-level statusLine windows.
@@ -2390,6 +2396,12 @@ mod tests {
         assert!(UsageWindow::new(WindowKind::FiveHour, 20.0, None)
             .unwrap()
             .is_current(1_001));
+        // A stored 0 is a missing clock, not the Unix epoch.
+        assert!(
+            UsageWindow::new(WindowKind::FiveHour, 20.0, Some(ResetAt(0)))
+                .unwrap()
+                .is_current(1_001)
+        );
     }
 
     #[test]

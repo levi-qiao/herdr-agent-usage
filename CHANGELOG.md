@@ -55,14 +55,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   conversation's title. With pane titles on, Agy's row uses that summary
   instead of the terminal title `agy`. A conversation that has no title yet
   still uses the latest visible prompt.
-- **Agy pools.** The sidebar shows the account's pools instead of the one
-  pool guessed from the model name. Three rows, in order: Gemini, Argon,
-  and Claude (`3p`, shared with GPT). Each row is that pool's tighter
-  bucket. A spare row shows a weekly bucket the first pass left out, so a
-  Carbon session whose Claude 5h is tighter than its week reads `g7d`,
-  `c5h`, and `c7d`. When both weeks are the looser bucket the spare stays
-  with the tighter week (`g5h`, `cla`, `g7d`). A Pro payload that
-  includes `gemini-argon-wtu-weekly` reads `gem`, `arn`, and `cla`.
+- **Agy pools.** Each signed-in account shows every bucket its statusLine
+  sent, in order Gemini 5h, Gemini 7d, Argon, Claude 5h, Claude 7d. The
+  fourth and fifth rows are `quota_pool` and `quota_pool_b`, empty for every
+  other provider. A pane logged into a different account keeps that login's
+  rows instead of collapsing to one `g7d` line under the Space head. A bucket
+  with no reset time stays visible; a stored reset of 0 is not an expiry
+  and is not labelled `due`.
 - An idle Claude or Agy pane shows the quota its statusLine hook just stored.
   The watch compares that mailbox when it is newer than the refresh copy, and
   the sidebar publish reads the same snapshot, so an icon update cannot put

@@ -372,6 +372,16 @@ fn context_is_the_penultimate_row_and_model_shares_provider_style() {
         })
         .unwrap();
     assert_eq!(context_index + 1, limit_index);
+    // Packed keeps 5h/7d/30d on one row. Agy's fourth and fifth buckets are
+    // the two rows after it, and they collapse when those tokens are empty.
+    assert!(row_contains_token(
+        rows.get(limit_index + 1).unwrap(),
+        "$quota_pool_normal"
+    ));
+    assert!(row_contains_token(
+        rows.get(limit_index + 2).unwrap(),
+        "$quota_pool_b_normal"
+    ));
     let nest_gap_index = rows
         .iter()
         .position(|row| {
@@ -385,7 +395,7 @@ fn context_is_the_penultimate_row_and_model_shares_provider_style() {
             })
         })
         .unwrap();
-    assert_eq!(limit_index + 1, nest_gap_index);
+    assert_eq!(limit_index + 3, nest_gap_index);
     assert_eq!(nest_gap_index + 1, rows.len());
 
     let identity = rows
