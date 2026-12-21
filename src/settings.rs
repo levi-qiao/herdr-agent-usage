@@ -13,8 +13,8 @@
 
 use crate::cache::CacheStore;
 use crate::cli::{
-    AgentOrder, AgentSelection, FieldSet, LowQuotaAlert, PaneTitles, PercentStyle, SidebarField,
-    SidebarLayout, SidebarPacing, SidebarRowGap, StatuslinePace,
+    AgentOrder, AgentSelection, FieldSet, LowQuotaAlert, PaneTitles, PercentStyle, QuotaDedup,
+    SidebarField, SidebarLayout, SidebarPacing, SidebarRowGap, StatuslinePace,
 };
 use crate::model::Harness;
 use crate::prefs;
@@ -48,6 +48,7 @@ enum Choice {
     RowGap,
     Interval,
     Order,
+    QuotaDedup,
     Alert,
 }
 
@@ -62,6 +63,7 @@ impl Choice {
             Self::RowGap => "Row gap",
             Self::Interval => "Watch interval",
             Self::Order => "Agent order",
+            Self::QuotaDedup => "Quota dedup",
             Self::Alert => "Low quota alert",
         }
     }
@@ -78,6 +80,7 @@ fn rows() -> Vec<Row> {
         Row::Choice(Choice::RowGap),
         Row::Choice(Choice::Interval),
         Row::Choice(Choice::Order),
+        Row::Choice(Choice::QuotaDedup),
         Row::Choice(Choice::Alert),
         Row::Header("Fields"),
     ];
@@ -98,6 +101,7 @@ pub struct Settings {
     gap: SidebarRowGap,
     interval_seconds: u64,
     order: AgentOrder,
+    quota_dedup: QuotaDedup,
     alert: LowQuotaAlert,
     fields: FieldSet,
     /// Indexed by [`AgentSelection::SUPPORTED`], so the whole struct stays
@@ -125,6 +129,7 @@ impl Settings {
                 .map(CacheStore::watch_interval_seconds)
                 .unwrap_or(crate::cache::DEFAULT_WATCH_INTERVAL_SECONDS),
             order: crate::configure::resolved_agent_order(None, cache),
+            quota_dedup: crate::configure::resolved_quota_dedup(None, cache),
             alert: crate::configure::resolved_low_quota_alert(None, cache),
             fields: crate::configure::resolved_fields(None, cache),
             agents,
@@ -141,6 +146,7 @@ impl Settings {
             Choice::RowGap => self.gap.to_string(),
             Choice::Interval => format_interval(self.interval_seconds),
             Choice::Order => self.order.as_str().to_string(),
+            Choice::QuotaDedup => self.quota_dedup.as_str().to_string(),
             Choice::Alert => self.alert.to_string(),
         }
     }
@@ -187,6 +193,10 @@ impl Settings {
                 AgentOrder::Default => "Herdr's own policy",
                 AgentOrder::Quota => "by Space, least quota left first",
                 AgentOrder::Tabs => "tab order, one account together",
+            },
+            Choice::QuotaDedup => match self.quota_dedup {
+                QuotaDedup::Space => "once per Space",
+                QuotaDedup::Global => "once across all Spaces",
             },
             Choice::Alert => match self.alert.is_off() {
                 true => "no notification",
@@ -268,6 +278,12 @@ impl Settings {
                 let next = (current as i8 + step).rem_euclid(count);
                 self.order = AgentOrder::CHOICES[next as usize];
             }
+            Row::Choice(Choice::QuotaDedup) => {
+                self.quota_dedup = match self.quota_dedup {
+                    QuotaDedup::Space => QuotaDedup::Global,
+                    QuotaDedup::Global => QuotaDedup::Space,
+                }
+            }
             Row::Choice(Choice::Alert) => {
                 let current = LowQuotaAlert::CHOICES
                     .iter()
@@ -325,6 +341,8 @@ impl Settings {
             self.fields.as_list(),
             "--agent-order".to_string(),
             self.order.as_str().to_string(),
+            "--quota-dedup".to_string(),
+            self.quota_dedup.as_str().to_string(),
             "--low-quota-alert".to_string(),
             self.alert.to_string(),
         ];
@@ -659,6 +677,7 @@ mod tests {
             gap: SidebarRowGap::SEPARATED,
             interval_seconds: 60,
             order: AgentOrder::Quota,
+            quota_dedup: QuotaDedup::Space,
             alert: LowQuotaAlert::OFF,
             fields: FieldSet::all(),
             agents: [true; AgentSelection::SUPPORTED.len()],
@@ -827,6 +846,8 @@ mod tests {
                 "provider,model,cache,ttl,context,5h,7d,30d",
                 "--agent-order",
                 "quota",
+                "--quota-dedup",
+                "space",
                 "--low-quota-alert",
                 "off",
                 "--watch-interval-seconds",

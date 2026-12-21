@@ -59,6 +59,7 @@ fn main() -> Result<()> {
             brand_colors,
             agent_order,
             low_quota_alert,
+            quota_dedup,
         } => herdr_agent_quota::configure::run(
             check,
             apply,
@@ -76,6 +77,7 @@ fn main() -> Result<()> {
                 brand_colors,
                 agent_order,
                 low_quota_alert,
+                quota_dedup,
             },
         ),
         Command::ClaudeStatusline => herdr_agent_quota::configure::claude::run_statusline_hook(),

@@ -733,7 +733,12 @@ fn relayout(seed: Option<String>) -> Result<()> {
 }
 
 fn stale_layout_workspaces(panes: &[AgentPane], order: PanelOrder) -> BTreeSet<String> {
-    let groups = QuotaGroups::new(panes, order, &PayerEvidence::from_cache());
+    let groups = QuotaGroups::new_with_dedup(
+        panes,
+        order,
+        crate::herdr::quota_dedup(),
+        &PayerEvidence::from_cache(),
+    );
     // The tabs view sorts by tab position, which a close, move, or new tab
     // shifts without changing any group. Headroom-keyed stacks move only with
     // quota, so the quota view never needs this check.
@@ -2159,7 +2164,12 @@ fn left_behind_panes(
     publishing: &[AgentPane],
     order: PanelOrder,
 ) -> Vec<AgentPane> {
-    let groups = QuotaGroups::new(inventory, order, &PayerEvidence::from_cache());
+    let groups = QuotaGroups::new_with_dedup(
+        inventory,
+        order,
+        crate::herdr::quota_dedup(),
+        &PayerEvidence::from_cache(),
+    );
     let spaces = publishing
         .iter()
         .map(|pane| pane.workspace_id.as_str())
@@ -2171,7 +2181,7 @@ fn left_behind_panes(
     // A live group's other members are `vendor_row_sync_extras`' to restyle.
     let live_groups = publishing
         .iter()
-        .filter_map(|pane| groups.key(&pane.pane_id))
+        .filter_map(|pane| groups.sync_key(&pane.pane_id))
         .collect::<BTreeSet<_>>();
     inventory
         .iter()
@@ -2179,8 +2189,8 @@ fn left_behind_panes(
             !published.contains(pane.pane_id.as_str())
                 && spaces.contains(pane.workspace_id.as_str())
                 && groups
-                    .key(&pane.pane_id)
-                    .is_none_or(|key| !live_groups.contains(key))
+                    .sync_key(&pane.pane_id)
+                    .is_none_or(|key| !live_groups.contains(&key))
                 && pane_misnested(pane, &groups)
         })
         .cloned()
@@ -2190,7 +2200,11 @@ fn left_behind_panes(
 /// Whether a pane's published styling disagrees with its group role.
 fn pane_misnested(pane: &AgentPane, groups: &QuotaGroups) -> bool {
     match groups.head(&pane.pane_id) {
-        Some(head) => pane_needs_vendor_restyle(pane, groups, head == pane.pane_id),
+        Some(_) => pane_needs_vendor_restyle(
+            pane,
+            groups,
+            groups.should_show_account_quota(&pane.pane_id),
+        ),
         // A pane that shares no row, such as a Claude tab whose sibling turned
         // out to be another login, must not keep a head's or a child's styling.
         None => pane_keeps_nested_styling(pane),
@@ -2202,7 +2216,12 @@ fn vendor_row_sync_extras(
     inventory: &[AgentPane],
     order: PanelOrder,
 ) -> Vec<PaneTokens> {
-    let groups = QuotaGroups::new(inventory, order, &PayerEvidence::from_cache());
+    let groups = QuotaGroups::new_with_dedup(
+        inventory,
+        order,
+        crate::herdr::quota_dedup(),
+        &PayerEvidence::from_cache(),
+    );
     let stack = vendor_stack_keys(inventory, tokens, order);
     let published = tokens
         .iter()
@@ -2210,18 +2229,18 @@ fn vendor_row_sync_extras(
         .collect::<BTreeSet<_>>();
     let live_groups = tokens
         .iter()
-        .filter_map(|token| groups.key(&token.pane_id))
+        .filter_map(|token| groups.sync_key(&token.pane_id))
         .collect::<BTreeSet<_>>();
     inventory
         .iter()
         .filter(|pane| {
             !published.contains(pane.pane_id.as_str())
                 && groups
-                    .key(&pane.pane_id)
-                    .is_some_and(|key| live_groups.contains(key))
+                    .sync_key(&pane.pane_id)
+                    .is_some_and(|key| live_groups.contains(&key))
         })
         .filter_map(|pane| {
-            let should_show = groups.head(&pane.pane_id) == Some(pane.pane_id.as_str());
+            let should_show = groups.should_show_account_quota(&pane.pane_id);
             let stack_moved = stack.get(&pane.pane_id) != pane.tokens.get(STACK_TOKEN);
             (stack_moved || pane_needs_vendor_restyle(pane, &groups, should_show)).then(|| {
                 PaneTokens {
@@ -2236,19 +2255,21 @@ fn vendor_row_sync_extras(
         .collect()
 }
 
-/// Keep account quota on one pane per payer *in each Space*. Two Grok tabs
-/// in the same project collapse; a Grok in another Space stays.
+/// Keep account quota on one pane per payer in each Space, or once globally
+/// when `quota-dedup` is set to `global`.
 fn mark_one_quota_row_per_vendor(
     tokens: &mut [PaneTokens],
     panes: &[AgentPane],
     order: PanelOrder,
 ) {
-    let groups = QuotaGroups::new(panes, order, &PayerEvidence::from_cache());
+    let groups = QuotaGroups::new_with_dedup(
+        panes,
+        order,
+        crate::herdr::quota_dedup(),
+        &PayerEvidence::from_cache(),
+    );
     for token in tokens.iter_mut() {
-        if groups
-            .head(&token.pane_id)
-            .is_some_and(|head| head != token.pane_id)
-        {
+        if !groups.should_show_account_quota(&token.pane_id) {
             token.show_account_quota = false;
         }
     }
@@ -2294,7 +2315,8 @@ fn pane_needs_vendor_restyle(pane: &AgentPane, groups: &QuotaGroups, should_show
     if nested && should_show && !pane_has_share_windows(pane) {
         return true;
     }
-    if nested && !should_show && pane_has_brand_identity(pane) {
+    let is_space_child = nested && groups.head(&pane.pane_id) != Some(pane.pane_id.as_str());
+    if is_space_child && pane_has_brand_identity(pane) {
         return true;
     }
     !nested && pane_keeps_nested_styling(pane)

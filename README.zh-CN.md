@@ -178,6 +178,7 @@ herdr plugin pane open --plugin herdr-agent-usage --entrypoint settings --focus
 | Fields | 默认开启提供方、主题、模型、上下文、短期／长期／月度额度；cache 与 TTL 可选 |
 | Pane titles | 开启（默认）时 topic 行显示会滚动的终端标题；关闭则保留提取出的 topic。标签名和它同一行 |
 | Agent order | 按 Space 分组，组内剩余额度最少优先（默认）；按 Space 保持标签页顺序、同一账号的标签页放在一起；或使用 Herdr 自己的排序 |
+| Quota dedup | `space`（默认）每个 Space 显示一次同一账号的额度条；`global` 在所有 Space 之间只显示一次额度条，同时保留每个 Space 自己的标题、图标、模型、topic 和 `cx` |
 | Low quota alert | 关闭，或设置 1%–100% 的提醒阈值 |
 | Agents | Claude、Codex、Grok、Agy、OpenCode、Pi、OMP、Devin、Muse、Cursor、Kilo、MiMo、DeepSeek |
 

@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Cross-Space quota deduplication (`--quota-dedup space|global`).** Default
+  remains `space` (show an account's quota bars once per Space). Setting
+  `global` in settings (`prefix+shift+q`) or via `--quota-dedup global` shows
+  each `(harness, scope)` account's `5h`/`7d`/`30d`/pool bars once across all
+  Spaces while keeping every other Space's header, icon, model, topic, and
+  `cx` intact.
 - **DeepSeek Harness (dsh-TUI, `dst`).** A `dsh-tui` pane gets a
   `DeepSeek/<model>` row with the session title as its topic, `cx` from the
   newest request against the window DSH sent, the session's cache hit rate,

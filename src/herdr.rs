@@ -1971,6 +1971,12 @@ pub(crate) fn panel_order() -> PanelOrder {
     }
 }
 
+/// Whether identical account quota bars are collapsed per Space or globally.
+pub(crate) fn quota_dedup() -> crate::cli::QuotaDedup {
+    let cache = crate::cache::CacheStore::from_env().ok();
+    crate::configure::resolved_quota_dedup(None, cache.as_ref())
+}
+
 /// Who pays for a pane, when that is not on the pane itself.
 ///
 /// Claude's account is the digest its statusLine hook records in the Claude
@@ -2145,6 +2151,8 @@ pub(crate) struct QuotaGroups {
     keys: BTreeMap<String, GroupKey>,
     heads: BTreeMap<GroupKey, String>,
     sizes: BTreeMap<GroupKey, usize>,
+    global_dedup: bool,
+    global_suppressed: BTreeSet<String>,
 }
 
 impl QuotaGroups {
@@ -2157,10 +2165,20 @@ impl QuotaGroups {
         order: PanelOrder,
         evidence: &PayerEvidence,
     ) -> Self {
+        Self::new_with_dedup(panes, order, crate::cli::QuotaDedup::Space, evidence)
+    }
+
+    pub(crate) fn new_with_dedup<'a>(
+        panes: impl IntoIterator<Item = &'a AgentPane>,
+        order: PanelOrder,
+        dedup: crate::cli::QuotaDedup,
+        evidence: &PayerEvidence,
+    ) -> Self {
         let mut keys = BTreeMap::new();
         let mut heads: BTreeMap<GroupKey, String> = BTreeMap::new();
         let mut sizes = BTreeMap::new();
         let mut drawn_before: BTreeMap<String, Option<GroupKey>> = BTreeMap::new();
+        let mut ordered = Vec::new();
         for pane in panes {
             let previous = drawn_before.get(&pane.workspace_id).cloned().flatten();
             let key = nest_group_key(pane, evidence).map(|(workspace, index, scope)| {
@@ -2180,6 +2198,7 @@ impl QuotaGroups {
             let Some(key) = key else {
                 continue;
             };
+            ordered.push((pane.pane_id.clone(), key.clone()));
             *sizes.entry(key.clone()).or_insert(0usize) += 1;
             // Herdr's order and the tabs view draw the first pane on top, so
             // it carries the header. The quota view sorts the head by
@@ -2195,20 +2214,61 @@ impl QuotaGroups {
                 .or_insert_with(|| pane.pane_id.clone());
             keys.insert(pane.pane_id.clone(), key);
         }
-        Self { keys, heads, sizes }
+        let global_dedup = dedup == crate::cli::QuotaDedup::Global;
+        let mut global_suppressed = BTreeSet::new();
+        if global_dedup {
+            let mut winning_space: BTreeMap<(u8, String), String> = BTreeMap::new();
+            for (pane_id, (workspace, index, scope, _)) in ordered {
+                let account = (index, scope);
+                let owner = winning_space
+                    .entry(account)
+                    .or_insert_with(|| workspace.clone());
+                if *owner != workspace {
+                    global_suppressed.insert(pane_id);
+                }
+            }
+        }
+        Self {
+            keys,
+            heads,
+            sizes,
+            global_dedup,
+            global_suppressed,
+        }
     }
 
     pub(crate) fn key(&self, pane_id: &str) -> Option<&GroupKey> {
         self.keys.get(pane_id)
     }
 
+    /// Key identifying all panes whose quota display must stay in sync when
+    /// any one of them changes: `(harness, scope)` under `global`, or the
+    /// full Space `GroupKey` under `space`.
+    pub(crate) fn sync_key(&self, pane_id: &str) -> Option<(String, u8, String, String)> {
+        self.keys.get(pane_id).map(|key| {
+            if self.global_dedup {
+                (String::new(), key.1, key.2.clone(), String::new())
+            } else {
+                key.clone()
+            }
+        })
+    }
+
     fn head_of(&self, key: &GroupKey) -> &str {
         self.heads.get(key).map(String::as_str).unwrap_or_default()
     }
 
-    /// The pane that shows the group's account quota.
+    /// The pane that shows the group's account quota inside its Space.
     pub(crate) fn head(&self, pane_id: &str) -> Option<&str> {
         self.key(pane_id).map(|key| self.head_of(key))
+    }
+
+    /// Whether this pane should render account quota rows (`5h`/`7d`/`30d`/`pool`).
+    pub(crate) fn should_show_account_quota(&self, pane_id: &str) -> bool {
+        if self.global_suppressed.contains(pane_id) {
+            return false;
+        }
+        self.head(pane_id).is_none_or(|head| head == pane_id)
     }
 
     pub(crate) fn is_nested(&self, pane_id: &str) -> bool {
@@ -5666,6 +5726,55 @@ mod tests {
             tokens.get("quota_provider_model").map(String::as_str),
             Some("Grok/grok-4.6")
         );
+    }
+
+    #[test]
+    fn global_quota_dedup_suppresses_account_rows_in_later_spaces() {
+        let pane = |id: &str, workspace: &str| AgentPane {
+            pane_id: id.to_string(),
+            workspace_id: workspace.to_string(),
+            cwd: String::new(),
+            title: String::new(),
+            harness: Harness::Grok,
+            session: None,
+            session_summary: String::new(),
+            topic: String::new(),
+            tokens: BTreeMap::new(),
+            status: AgentStatus::Idle,
+            focused: false,
+            state_change_seq: 0,
+            codex_home: CodexHome::Canonical,
+        };
+        let p1 = pane("w1:p1", "w1");
+        let p2 = pane("w2:p1", "w2");
+        let p3 = pane("w2:p2", "w2");
+        let evidence = PayerEvidence::from_cache();
+
+        let space = QuotaGroups::new_with_dedup(
+            [&p1, &p2, &p3],
+            PanelOrder::Quota,
+            crate::cli::QuotaDedup::Space,
+            &evidence,
+        );
+        assert!(space.should_show_account_quota("w1:p1"));
+        assert!(space.should_show_account_quota("w2:p1"));
+        assert!(!space.should_show_account_quota("w2:p2"));
+        assert_ne!(space.sync_key("w1:p1"), space.sync_key("w2:p1"));
+
+        let global = QuotaGroups::new_with_dedup(
+            [&p1, &p2, &p3],
+            PanelOrder::Quota,
+            crate::cli::QuotaDedup::Global,
+            &evidence,
+        );
+        assert!(global.should_show_account_quota("w1:p1"));
+        assert!(!global.should_show_account_quota("w2:p1"));
+        assert!(!global.should_show_account_quota("w2:p2"));
+        assert_eq!(global.sync_key("w1:p1"), global.sync_key("w2:p1"));
+        // Within w2, Space nesting stays intact so w2:p1 keeps its Space role.
+        assert_eq!(global.head("w2:p1"), Some("w2:p1"));
+        assert_eq!(global.head("w2:p2"), Some("w2:p1"));
+        assert!(global.is_nested("w2:p1"));
     }
 
     #[test]
