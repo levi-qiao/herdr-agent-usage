@@ -147,6 +147,10 @@ pub enum Command {
         /// percentage or below. `off` (default) never notifies.
         #[arg(long, value_parser = parse_low_quota_alert)]
         low_quota_alert: Option<LowQuotaAlert>,
+        /// Deduplicate identical account quota bars per Space (default) or
+        /// globally across all Spaces.
+        #[arg(long, value_enum)]
+        quota_dedup: Option<QuotaDedup>,
     },
     /// Render the settings pane shown in the Herdr popup pane.
     Settings,
@@ -251,6 +255,44 @@ impl PaneTitles {
         match value.trim().to_ascii_lowercase().as_str() {
             "on" | "true" => Some(Self::On),
             "off" | "false" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn from_arg_or_env(value: Option<Self>) -> Option<Self> {
+        value.or_else(|| {
+            std::env::var(Self::ENV)
+                .ok()
+                .as_deref()
+                .and_then(Self::parse)
+        })
+    }
+}
+
+/// Whether identical account quota bars are collapsed per Space or globally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum QuotaDedup {
+    /// Show an account's quota bars once per Space (default).
+    #[default]
+    Space,
+    /// Show an account's quota bars once across all Spaces.
+    Global,
+}
+
+impl QuotaDedup {
+    pub const ENV: &'static str = "HERDR_AGENT_QUOTA_QUOTA_DEDUP";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Space => "space",
+            Self::Global => "global",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "space" => Some(Self::Space),
+            "global" => Some(Self::Global),
             _ => None,
         }
     }
@@ -567,6 +609,7 @@ pub struct ConfigureOptions {
     pub brand_colors: Option<BrandColors>,
     pub agent_order: Option<AgentOrder>,
     pub low_quota_alert: Option<LowQuotaAlert>,
+    pub quota_dedup: Option<QuotaDedup>,
 }
 
 /// Whether recurring quota windows show quota or spending pace in the sidebar.
@@ -1436,6 +1479,18 @@ mod tests {
                 Harness::OpenCode,
                 Harness::Pi,
             ]
+        );
+    }
+
+    #[test]
+    fn quota_dedup_defaults_to_space_and_parses_values() {
+        assert_eq!(QuotaDedup::default(), QuotaDedup::Space);
+        assert_eq!(QuotaDedup::parse(" space "), Some(QuotaDedup::Space));
+        assert_eq!(QuotaDedup::parse("GLOBAL"), Some(QuotaDedup::Global));
+        assert_eq!(QuotaDedup::parse("junk"), None);
+        assert_eq!(
+            QuotaDedup::from_arg_or_env(Some(QuotaDedup::Global)),
+            Some(QuotaDedup::Global)
         );
     }
 

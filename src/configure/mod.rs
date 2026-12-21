@@ -10,7 +10,7 @@ mod statusline;
 use crate::cache::CacheStore;
 use crate::cli::{
     AgentOrder, AgentSelection, BrandColors, ConfigureOptions, FieldSet, LowQuotaAlert, PaneTitles,
-    PercentStyle, SidebarLayout, SidebarPacing, SidebarRowGap, StatuslinePace,
+    PercentStyle, QuotaDedup, SidebarLayout, SidebarPacing, SidebarRowGap, StatuslinePace,
 };
 use crate::model::Harness;
 use crate::prefs;
@@ -78,6 +78,7 @@ pub fn run(
             cache.clear_watch_interval()?;
             cache.clear_sidebar_layout()?;
             cache.clear_pane_titles()?;
+            cache.clear_quota_dedup()?;
             cache.clear_row_gap()?;
             cache.clear_percent_style()?;
             cache.clear_sidebar_pacing()?;
@@ -117,6 +118,9 @@ pub fn run(
         let pane_titles = resolved_pane_titles(options.pane_titles, Some(&cache));
         cache.set_pane_titles(pane_titles)?;
         prefs::write(prefs::PANE_TITLES, pane_titles.as_str())?;
+        let quota_dedup = resolved_quota_dedup(options.quota_dedup, Some(&cache));
+        cache.set_quota_dedup(quota_dedup)?;
+        prefs::write(prefs::QUOTA_DEDUP, quota_dedup.as_str())?;
         let gap = resolved_row_gap(options.row_gap, Some(&cache));
         cache.set_row_gap(gap)?;
         prefs::write(prefs::ROW_GAP, &gap.to_string())?;
@@ -227,6 +231,16 @@ pub(crate) fn resolved_pane_titles(
     PaneTitles::from_arg_or_env(explicit)
         .or_else(|| prefs::read(prefs::PANE_TITLES).and_then(|value| PaneTitles::parse(&value)))
         .or_else(|| cache.and_then(CacheStore::pane_titles))
+        .unwrap_or_default()
+}
+
+pub(crate) fn resolved_quota_dedup(
+    explicit: Option<QuotaDedup>,
+    cache: Option<&CacheStore>,
+) -> QuotaDedup {
+    QuotaDedup::from_arg_or_env(explicit)
+        .or_else(|| prefs::read(prefs::QUOTA_DEDUP).and_then(|value| QuotaDedup::parse(&value)))
+        .or_else(|| cache.and_then(CacheStore::quota_dedup))
         .unwrap_or_default()
 }
 

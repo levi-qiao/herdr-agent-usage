@@ -1,6 +1,6 @@
 use crate::cli::{
-    AgentOrder, BrandColors, FieldSet, LowQuotaAlert, PaneTitles, PercentStyle, SidebarLayout,
-    SidebarPacing, SidebarRowGap, StatuslinePace,
+    AgentOrder, BrandColors, FieldSet, LowQuotaAlert, PaneTitles, PercentStyle, QuotaDedup,
+    SidebarLayout, SidebarPacing, SidebarRowGap, StatuslinePace,
 };
 use crate::identity::PLUGIN_ID;
 use crate::model::{
@@ -23,6 +23,7 @@ const WATCH_INTERVAL_ENV: &str = "HERDR_AGENT_QUOTA_WATCH_INTERVAL_SECONDS";
 const WATCH_INTERVAL_FILE: &str = "watch-interval-seconds";
 const SIDEBAR_LAYOUT_FILE: &str = "sidebar-layout";
 const PANE_TITLES_FILE: &str = "pane-titles";
+const QUOTA_DEDUP_FILE: &str = "quota-dedup";
 const ROW_GAP_FILE: &str = "row-gap";
 const QUOTA_PERCENT_FILE: &str = "quota-percent";
 const SIDEBAR_PACING_FILE: &str = "sidebar-pacing";
@@ -643,6 +644,26 @@ impl CacheStore {
         }
     }
 
+    pub fn quota_dedup(&self) -> Option<QuotaDedup> {
+        fs::read_to_string(self.quota_dedup_path())
+            .ok()
+            .as_deref()
+            .and_then(QuotaDedup::parse)
+    }
+
+    pub fn set_quota_dedup(&self, value: QuotaDedup) -> Result<()> {
+        self.ensure()?;
+        fs::write(self.quota_dedup_path(), value.as_str()).context("write quota dedup preference")
+    }
+
+    pub fn clear_quota_dedup(&self) -> Result<()> {
+        match fs::remove_file(self.quota_dedup_path()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("remove quota dedup preference"),
+        }
+    }
+
     pub fn row_gap(&self) -> Option<SidebarRowGap> {
         fs::read_to_string(self.row_gap_path())
             .ok()
@@ -1032,6 +1053,10 @@ impl CacheStore {
 
     fn pane_titles_path(&self) -> PathBuf {
         self.root.join(PANE_TITLES_FILE)
+    }
+
+    fn quota_dedup_path(&self) -> PathBuf {
+        self.root.join(QUOTA_DEDUP_FILE)
     }
 
     fn row_gap_path(&self) -> PathBuf {

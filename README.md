@@ -206,6 +206,7 @@ herdr plugin pane open --plugin herdr-agent-usage --entrypoint settings --focus
 | Fields | Provider, topic, model, context, short/long/monthly quota on by default; cache and TTL optional |
 | Pane titles | On (default) puts the scrolling terminal title on the topic line; off keeps the extracted topic. The tab name shares that line |
 | Agent order | Group by Space, least quota left first (default); by Space in tab order with one account's tabs together; or Herdr's own policy |
+| Quota dedup | `space` (default) shows an account's quota bars once per Space; `global` shows them once across all Spaces while keeping each Space's own header, icon, model, topic, and `cx` |
 | Low quota alert | Off or a threshold from 1% to 100% |
 | Agents | Claude, Codex, Grok, Agy, OpenCode, Pi, OMP, Devin, Muse, Cursor, Kilo, MiMo, DeepSeek |
 

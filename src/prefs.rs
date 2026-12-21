@@ -28,9 +28,10 @@ pub const FIELDS: &str = "fields";
 pub const BRAND_COLORS: &str = "brand-colors";
 pub const AGENT_ORDER: &str = "agent-order";
 pub const LOW_QUOTA_ALERT: &str = "low-quota-alert";
+pub const QUOTA_DEDUP: &str = "quota-dedup";
 
 /// Every preference a full uninstall must forget.
-pub const ALL: [&str; 12] = [
+pub const ALL: [&str; 13] = [
     AGENTS,
     WATCH_INTERVAL_SECONDS,
     SIDEBAR_LAYOUT,
@@ -43,6 +44,7 @@ pub const ALL: [&str; 12] = [
     BRAND_COLORS,
     AGENT_ORDER,
     LOW_QUOTA_ALERT,
+    QUOTA_DEDUP,
 ];
 
 fn directory() -> Option<PathBuf> {
